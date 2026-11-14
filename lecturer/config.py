@@ -43,20 +43,68 @@ def _env_bool(name: str, default: bool) -> bool:
     return val.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _env_int_tuple(name: str, default: tuple[int, ...]) -> tuple[int, ...]:
+    """Read a comma-separated, zero-based channel list from the environment."""
+
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return tuple(int(value.strip()) for value in raw.split(",") if value.strip())
+    except ValueError as exc:
+        raise ValueError(f"{name} must contain comma-separated integers") from exc
+
+
 @dataclass(frozen=True)
 class AudioConfig:
-    # Источник звука: "screen" | "mic" | "both"
+    # Источник звука по умолчанию (если --source не передан и автодетект не сработал)
     source_mode: str = _env("LECTURER_AUDIO_SOURCE", "screen")
 
-    # Имена входных устройств sounddevice.
+    # Capture devices. Output routing is configured separately below: a
+    # Multi-Output Device is an output and must never be opened as InputStream.
     screen_device_name: str = _env("LECTURER_SCREEN_DEVICE", "BlackHole 2ch")
     mic_device_name: str = _env("LECTURER_MIC_DEVICE", "MacBook Pro Microphone")
-    # Устройство для режима "both" — Aggregate Device, настраивается один раз
-    # в Audio MIDI Setup.app (BlackHole 2ch + микрофон в одном виртуальном устройстве).
     aggregate_device_name: str = _env("LECTURER_AGGREGATE_DEVICE", "Lecturer Aggregate")
 
+    # Multi-Output Devices used only for playback. They must contain BlackHole
+    # plus the physical headphones/speakers so meeting audio reaches both.
+    screen_output_device_name: str = _env(
+        "LECTURER_SCREEN_OUTPUT_DEVICE", "Lecturer - Screen"
+    )
+    airpods_output_device_name: str = _env(
+        "LECTURER_AIRPODS_OUTPUT_DEVICE", "Lecturer - AirPods"
+    )
+
+    # Channel layout of Lecturer Aggregate, zero-based. In the current Audio
+    # MIDI Setup channel 0 is MacBook mic and channels 1,2 are BlackHole L/R.
+    aggregate_mic_channels: tuple[int, ...] = field(
+        default_factory=lambda: _env_int_tuple("LECTURER_MIC_CHANNELS", (0,))
+    )
+    aggregate_system_channels: tuple[int, ...] = field(
+        default_factory=lambda: _env_int_tuple("LECTURER_SYSTEM_CHANNELS", (1, 2))
+    )
+    mic_gain: float = _env_float("LECTURER_MIC_GAIN", 1.0)
+    system_gain: float = _env_float("LECTURER_SYSTEM_GAIN", 1.0)
+
+    # 0 means: use the device native sample rate reported by CoreAudio. Audio
+    # is resampled to sample_rate immediately before VAD/Whisper.
+    capture_sample_rate: int = _env_int("LECTURER_CAPTURE_SAMPLE_RATE", 0)
     sample_rate: int = _env_int("LECTURER_SAMPLE_RATE", 16000)
-    channels: int = _env_int("LECTURER_CHANNELS", 1)
+    save_source_audio: bool = _env_bool("LECTURER_SAVE_SOURCE_AUDIO", True)
+
+    # Таблица маппинга: подстрока имени системного устройства -> "mode:device_name"
+    # Ключи проверяются по вхождению (регистронезависимо), длинные — первыми.
+    # Значение: "mode:sounddevice_name" или просто "mode".
+    device_mode_map: dict = field(default_factory=lambda: {
+        "Lecturer - Screen":        "screen:BlackHole 2ch",
+        "Lecturer Aggregate":       "both:Lecturer Aggregate",
+        # Lecturer - AirPods is output-only. Capture from the aggregate input.
+        "Lecturer - AirPods":       "both:Lecturer Aggregate",
+        # Direct AirPods output is detected so CLI can explain that BlackHole
+        # is bypassed and ask for the Lecturer multi-output profile.
+        "AirPods":                  "both:Lecturer Aggregate",
+        "BlackHole":                "screen:BlackHole 2ch",
+    })
 
 
 @dataclass(frozen=True)
@@ -77,7 +125,7 @@ class WhisperConfig:
     
     # Авто-стоп: если не было речи столько секунд — запись останавливается.
     # 0 = выключено.
-    auto_stop_silence_sec: float = _env_float("LECTURER_AUTO_STOP_SILENCE_SEC", 30.0)
+    auto_stop_silence_sec: float = _env_float("LECTURER_AUTO_STOP_SILENCE_SEC", 1200.0)
 
 
 @dataclass(frozen=True)
@@ -103,6 +151,7 @@ class AnytypeConfig:
     api_key: str = _env("ANYTYPE_API_KEY", "")
     space_id: str = _env("ANYTYPE_SPACE_ID", "")
     api_version: str = _env("ANYTYPE_API_VERSION", "2025-11-08")
+    api_base_url: str = _env("ANYTYPE_API_BASE_URL", "")
     # "page" работает всегда из коробки. "lecture_note" — кастомный тип,
     # который нужно один раз создать в приложении Anytype (Settings -> Types).
     type_key: str = _env("ANYTYPE_TYPE_KEY", "page")

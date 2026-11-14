@@ -9,7 +9,7 @@ from lecturer.summarize.ollama_client import build_summary_prompt
 def test_chunk_prompt_contains_text_and_constraints():
     prompt = build_summary_prompt("тестовый текст", final=False)
     assert "тестовый текст" in prompt
-    assert "Не добавляй информацию" in prompt
+    assert "По необходимости добавляй знания" in prompt
     assert "Markdown" in prompt
 
 

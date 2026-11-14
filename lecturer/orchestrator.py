@@ -12,12 +12,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import time
 from datetime import datetime, timezone
 
-from lecturer.audio.capture import AudioSourceMode, device_name_for_mode
+from lecturer.audio.capture import AudioSourceMode, build_capture_plan
 from lecturer.config import settings
 from lecturer.export.anytype_client import AnytypeExporter, LectureNoteProperties
 from lecturer.session import Session, SessionLock
@@ -54,7 +53,8 @@ def _log_full_exception(exc: BaseException, prefix: str = "") -> None:
 
 
 class Pipeline:
-    def __init__(self, source_mode: AudioSourceMode = AudioSourceMode.SCREEN):
+    def __init__(self, source_mode=AudioSourceMode.SCREEN, detected_device=None):
+        self.detected_device = detected_device
         self.source_mode = source_mode
         self.session = Session.create(source_mode=source_mode.value)
         self.lock = SessionLock()
@@ -111,8 +111,15 @@ class Pipeline:
         return self.session
 
     def _run_transcription(self) -> None:
-        device_name = device_name_for_mode(self.source_mode)
-        self.transcriber = RealtimeTranscriber(device_name=device_name)
+        capture_plan = build_capture_plan(
+            self.source_mode,
+            detected_device=self.detected_device,
+        )
+        audio_path = self.session.audio_path if settings.audio.save_source_audio else None
+        self.transcriber = RealtimeTranscriber(
+            capture_plan=capture_plan,
+            audio_path=audio_path,
+        )
 
         t0 = time.monotonic()
         result = self.transcriber.start()  # блокирует до stop()
@@ -183,10 +190,10 @@ class Pipeline:
             logger.warning("Нет summary.md — экспорт пропущен.")
             return
 
-        _AUDIO_SOURCE_TAG = {"screen": "screen", "mic": "mic", "both": "screen+mic"}
+        _AUDIO_SOURCE_TAG = {"screen": "Screen", "mic": "Mic", "both": "Screen+Mic"}
 
         properties = LectureNoteProperties(
-            source_type="lecture",
+            source_type="Lecture",
             audio_source=_AUDIO_SOURCE_TAG.get(self.source_mode.value, self.source_mode.value),
             duration_sec=int(self.session.meta.duration_sec),
             recorded_at=self.session.meta.started_at,
@@ -195,13 +202,11 @@ class Pipeline:
         exporter = AnytypeExporter()
         t0 = time.monotonic()
         try:
-            result = asyncio.run(
-                exporter.export_markdown(
-                    self.session.summary_path,
-                    transcript_path=self.session.transcript_path,
-                    properties=properties,
-                    log_file=self.session.mcp_log_path,
-                )
+            result = exporter.export_markdown(
+                self.session.summary_path,
+                transcript_path=self.session.transcript_path,
+                properties=properties,
+                log_file=self.session.mcp_log_path,
             )
             self.session.meta.export_sec = round(time.monotonic() - t0, 1)
             self.session.meta.anytype_object_id = (

@@ -4,7 +4,9 @@
 Поддерживает лекции, рабочие встречи, любые видео со звуком.
 
 ```
-Звук (экран / микрофон)
+Multi-Output → BlackHole ─┐
+                          ├→ system/mic stems → mono mix
+Микрофон ─────────────────┘
     │
     ▼
 faster-whisper-small          — транскрибация в реальном времени с таймкодами
@@ -108,6 +110,16 @@ ANYTYPE_SPACE_ID=your_space_id_here
 
 ## Настройка захвата звука
 
+Lecturer разделяет **вывод** и **запись** звука:
+
+- Multi-Output Device отправляет звук одновременно в BlackHole и наушники;
+- Aggregate Device предоставляет приложению отдельные каналы BlackHole и микрофона;
+- `audio_sources.wav` сохраняет системный звук слева и микрофон справа;
+- Whisper получает mono-mix двух источников.
+
+Не выбирайте обычные AirPods как системный output: в этом случае звук встречи
+обходит BlackHole. Для встреч в наушниках должен быть выбран `Lecturer - AirPods`.
+
 ### Режим `screen` — только системный звук
 
 Нужен BlackHole (установлен на шаге 1). Один раз настройте Multi-Output Device,
@@ -116,8 +128,9 @@ ANYTYPE_SPACE_ID=your_space_id_here
 1. Откройте **Audio MIDI Setup.app** (Finder → Программы → Утилиты)
 2. Нажмите `+` внизу слева → **Create Multi-Output Device**
 3. Поставьте галочки напротив **BlackHole 2ch** и вашего динамика/наушников
-4. Назовите устройство, например `Lecturer Output`
-5. В **Системных настройках → Звук → Выход** выберите `Lecturer Output`
+4. Для колонок назовите устройство `Lecturer - Screen`, для наушников —
+   `Lecturer - AirPods`
+5. В **Системных настройках → Звук → Выход** выберите нужное устройство Lecturer
 
 Теперь звук идёт и в наушники, и через BlackHole в пайплайн.
 
@@ -126,7 +139,7 @@ ANYTYPE_SPACE_ID=your_space_id_here
 Ничего дополнительно настраивать не нужно. Проверьте имя устройства:
 
 ```bash
-./bin/lecturer list-devices
+./bin/lecturer audio-doctor
 ```
 
 И при необходимости поправьте в `.env`:
@@ -140,12 +153,28 @@ LECTURER_MIC_DEVICE=MacBook Pro Microphone
 Нужен Aggregate Device — объединяет BlackHole и микрофон в одно устройство:
 
 1. В **Audio MIDI Setup.app** нажмите `+` → **Create Aggregate Device**
-2. Поставьте галочки напротив **BlackHole 2ch** и вашего микрофона
+2. Поставьте галочки напротив **BlackHole 2ch** и микрофона MacBook
 3. Назовите устройство и укажите это имя в `.env`:
 
 ```env
 LECTURER_AGGREGATE_DEVICE=Lecturer Aggregate
 ```
+
+В рекомендуемой раскладке микрофон — канал 0, а BlackHole — каналы 1 и 2.
+Если порядок другой, укажите его явно:
+
+```env
+LECTURER_MIC_CHANNELS=0
+LECTURER_SYSTEM_CHANNELS=1,2
+```
+
+Для всех устройств желательно выбрать одну частоту (обычно 48 кГц) и включить
+Drift Correction для устройств, не являющихся Clock Source. Lecturer по
+умолчанию захватывает нативную частоту и сам ресемплирует в 16 кГц.
+
+Микрофон AirPods использовать можно, но macOS при этом обычно переключает
+Bluetooth в телефонный профиль и ухудшает качество воспроизведения. Поэтому
+рекомендуется использовать AirPods для вывода, а микрофон MacBook — для голоса.
 
 ---
 
@@ -238,9 +267,13 @@ ollama serve &
 ./bin/lecturer start --source screen     # системный звук
 ./bin/lecturer start --source mic        # микрофон
 ./bin/lecturer start --source both       # экран + микрофон
+./bin/lecturer start --source both --output-profile airpods
 ```
 
-Запись идёт до Ctrl+C или до авто-стопа (30 секунд тишины по умолчанию).
+Если `--source` не указан, режим определяется по активному output. Перед стартом
+Lecturer проверяет, что системный звук действительно направлен в BlackHole.
+
+Запись идёт до Ctrl+C или до авто-стопа (20 минут тишины по умолчанию).
 После остановки пайплайн автоматически суммаризирует транскрипт и создаёт
 объект в Anytype.
 
@@ -353,8 +386,14 @@ System Settings → Keyboard → Keyboard Shortcuts → Services → найди�
 ## Вспомогательные команды
 
 ```bash
-# Список всех входных аудиоустройств
-./bin/lecturer list-devices
+# Устройства, каналы, частоты и ошибки маршрутизации
+./bin/lecturer audio-doctor
+
+# Пять секунд показывать уровни system/mic без запуска Whisper
+./bin/lecturer audio-doctor --source both --monitor 5
+
+# Сквозной тест Multi-Output → BlackHole → Aggregate (будет слышен тихий тон)
+./bin/lecturer audio-doctor --source both --loopback screen
 
 # Список свойств Anytype-пространства с форматами
 ./bin/lecturer list-tags
@@ -386,11 +425,20 @@ System Settings → Keyboard → Keyboard Shortcuts → Services → найди�
 | `LECTURER_SCREEN_DEVICE` | `BlackHole 2ch` | Имя устройства для системного звука |
 | `LECTURER_MIC_DEVICE` | `MacBook Pro Microphone` | Имя микрофона |
 | `LECTURER_AGGREGATE_DEVICE` | `Lecturer Aggregate` | Имя Aggregate Device для режима `both` |
+| `LECTURER_SCREEN_OUTPUT_DEVICE` | `Lecturer - Screen` | Multi-Output для колонок + BlackHole |
+| `LECTURER_AIRPODS_OUTPUT_DEVICE` | `Lecturer - AirPods` | Multi-Output для AirPods + BlackHole |
+| `LECTURER_MIC_CHANNELS` | `0` | Каналы микрофона в Aggregate (с нуля) |
+| `LECTURER_SYSTEM_CHANNELS` | `1,2` | Каналы BlackHole в Aggregate (с нуля) |
+| `LECTURER_MIC_GAIN` | `1.0` | Усиление микрофона перед смешиванием |
+| `LECTURER_SYSTEM_GAIN` | `1.0` | Усиление системного звука перед смешиванием |
+| `LECTURER_CAPTURE_SAMPLE_RATE` | `0` | Частота захвата; `0` = нативная устройства |
+| `LECTURER_SAMPLE_RATE` | `16000` | Частота mono-mix для Whisper и stereo WAV |
+| `LECTURER_SAVE_SOURCE_AUDIO` | `true` | Сохранять `audio_sources.wav` (system L, mic R) |
 | `LECTURER_WHISPER_MODEL_PATH` | `~/Models/faster-whisper-small` | Путь к модели Whisper |
 | `LECTURER_WHISPER_DEVICE` | `cpu` | Устройство: `cpu` или `cuda` |
 | `LECTURER_WHISPER_LANGUAGE` | `ru` | Язык транскрибации |
 | `LECTURER_SILENCE_THRESHOLD` | `0.01` | Порог громкости для определения речи |
-| `LECTURER_AUTO_STOP_SILENCE_SEC` | `30.0` | Авто-стоп после N секунд тишины (0 = выкл) |
+| `LECTURER_AUTO_STOP_SILENCE_SEC` | `1200.0` | Авто-стоп после N секунд тишины (0 = выкл) |
 | `LECTURER_OLLAMA_URL` | `http://localhost:11434/api/generate` | URL Ollama API |
 | `LECTURER_OLLAMA_MODEL` | `qwen3.5:4b-mlx` | Модель суммаризации |
 | `LECTURER_OLLAMA_TIMEOUT` | `180` | Таймаут запроса к Ollama (сек) |
@@ -420,9 +468,12 @@ lecturer/
   config.py                      — все настройки, читает .env
   session.py                     — папка сессии, метрики, pid-файл
   orchestrator.py                — связывает все этапы в один прогон
-  cli.py                         — команды: start / stop / test-export / list-*
+  cli.py                         — start / stop / audio-doctor / export helpers
   audio/
-    capture.py                   — поиск устройств, запись WAV
+    capture.py                   — capture plans и проверка CoreAudio
+    device_detector.py           — активные input/output macOS
+    diagnostics.py               — audio-doctor и монитор уровней
+    mixer.py                     — маршрутизация, mix и ресемплинг
   transcribe/
     whisper_engine.py            — потоковая транскрибация, авто-стоп
   summarize/
@@ -434,6 +485,9 @@ bin/
   lecturer                       — лаунчер (находит venv автоматически)
 setup.sh                         — установка одной командой
 tests/
+  test_audio_capture.py
+  test_audio_mixer.py
+  test_device_detector.py
   test_chunking.py
   test_prompts.py
 ```
@@ -442,11 +496,11 @@ tests/
 
 ## Тесты
 
-Чистые функции тестируются без внешних зависимостей:
+Чистые функции маршрутизации, микширования и обработки текста тестируются без
+подключения к аудиоустройствам:
 
 ```bash
-python3 tests/test_chunking.py
-python3 tests/test_prompts.py
+pytest -q
 ```
 
 ---
