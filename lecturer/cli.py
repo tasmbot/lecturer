@@ -26,7 +26,14 @@ import logging
 import signal
 import sys
 
-from lecturer.audio.capture import AudioSourceMode
+from lecturer.audio.capture import AudioSourceMode, auto_detect_mode, build_capture_plan
+from lecturer.audio.diagnostics import (
+    format_audio_report,
+    monitor_levels,
+    run_loopback_test,
+    validate_output_route,
+)
+from lecturer.config import settings
 from lecturer.orchestrator import Pipeline
 from lecturer.session import send_stop_signal
 
@@ -48,7 +55,17 @@ def _setup_logging(verbose: bool) -> None:
 
 
 def cmd_start(args: argparse.Namespace) -> int:
-    pipeline = Pipeline(source_mode=AudioSourceMode(args.source))
+    if args.source is None:
+        mode, detected_device = auto_detect_mode()
+    else:
+        mode = AudioSourceMode(args.source)
+        detected_device = None
+
+    route_error = validate_output_route(mode, output_profile=args.output_profile)
+    if route_error:
+        logging.getLogger("lecturer.cli").error(route_error)
+        return 1
+    pipeline = Pipeline(source_mode=mode, detected_device=detected_device)
 
     def _on_signal(signum, _frame):
         logging.getLogger("lecturer.cli").info("Получен сигнал остановки, завершаю запись...")
@@ -74,6 +91,37 @@ def cmd_stop(_args: argparse.Namespace) -> int:
         print("Активная запись не найдена.")
         return 1
     print("Сигнал остановки отправлен, пайплайн завершает суммаризацию и экспорт...")
+    return 0
+
+
+def cmd_audio_doctor(args: argparse.Namespace) -> int:
+    """Validate CoreAudio routing without loading the Whisper model."""
+
+    print(format_audio_report())
+    if args.monitor <= 0 and args.loopback is None:
+        return 0
+
+    if args.source == "auto":
+        mode, detected_device = auto_detect_mode()
+    else:
+        mode = AudioSourceMode(args.source)
+        detected_device = None
+    plan = build_capture_plan(mode, detected_device=detected_device)
+    if args.monitor > 0:
+        print(f"\nMonitoring {mode.value} for {args.monitor:g}s...")
+        monitor_levels(plan, args.monitor)
+    if args.loopback is not None:
+        output_name = (
+            settings.audio.airpods_output_device_name
+            if args.loopback == "airpods"
+            else settings.audio.screen_output_device_name
+        )
+        print(f"\nPlaying a quiet loopback tone through {output_name!r}...")
+        system_rms, mic_rms = run_loopback_test(plan, output_name)
+        print(f"loopback system={system_rms:.5f} mic={mic_rms:.5f}")
+        if system_rms < 0.001:
+            print("ERROR: test tone did not reach the system-audio channels.")
+            return 1
     return 0
 
 
@@ -161,7 +209,7 @@ async def _list_tags_async(prop_key: str) -> None:
             for t in tags:
                 print(f"{t.get('id',''):<40} {t.get('key',''):<30} {t.get('name','')}")
 
-            print(f"\nПередавайте в multi_select: key (3-я колонка) или id (1-я колонка).")
+            print("\nПередавайте в multi_select: key (3-я колонка) или id (1-я колонка).")
 
 
 def cmd_list_tags(args: argparse.Namespace) -> int:
@@ -265,7 +313,7 @@ async def _list_templates_async(type_key: str) -> None:
             for t in templates:
                 print(f"{t.get('id',''):<50} {t.get('name','(без названия)')}")
 
-            print(f"\nДобавьте в .env: ANYTYPE_TEMPLATE_ID=<id нужного шаблона>")
+            print("\nДобавьте в .env: ANYTYPE_TEMPLATE_ID=<id нужного шаблона>")
 
 
 def cmd_list_templates(args: argparse.Namespace) -> int:
@@ -331,13 +379,45 @@ def build_parser() -> argparse.ArgumentParser:
     start.add_argument(
         "--source",
         choices=[m.value for m in AudioSourceMode],
-        default="screen",
-        help="источник звука: screen | mic | both",
+        default=None,
+        help="что записывать; если не указано — определяется по активному output",
+    )
+    start.add_argument(
+        "--output-profile",
+        choices=["auto", "airpods", "screen"],
+        default="auto",
+        help="ожидаемый Multi-Output Device (по умолчанию проверяется автоматически)",
     )
     start.set_defaults(func=cmd_start)
 
     stop = sub.add_parser("stop", help="остановить текущую запись", parents=[verbose_parent])
     stop.set_defaults(func=cmd_stop)
+
+    audio_doctor = sub.add_parser(
+        "audio-doctor",
+        help="проверить CoreAudio-устройства, каналы и уровни источников",
+        parents=[verbose_parent],
+    )
+    audio_doctor.add_argument(
+        "--source",
+        choices=["auto", *[m.value for m in AudioSourceMode]],
+        default="auto",
+        help="план для проверки уровней",
+    )
+    audio_doctor.add_argument(
+        "--monitor",
+        type=float,
+        default=0.0,
+        metavar="SECONDS",
+        help="печатать RMS system/mic указанное число секунд",
+    )
+    audio_doctor.add_argument(
+        "--loopback",
+        choices=["screen", "airpods"],
+        default=None,
+        help="проиграть тихий тестовый тон через выбранный Multi-Output",
+    )
+    audio_doctor.set_defaults(func=cmd_audio_doctor)
 
     list_tags = sub.add_parser(
         "list-tags",

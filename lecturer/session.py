@@ -3,7 +3,7 @@
 команда `lecturer stop` находит запущенный процесс `lecturer start`.
 
 Структура папки сессии (LECTURER_SESSIONS_ROOT/<timestamp>/):
-    audio.wav        — (опционально) сырой звук, если включено сохранение
+    audio_sources.wav — stereo: system audio (L), microphone (R)
     transcript.md     — транскрипт с таймкодами
     summary.md         — итоговый конспект
     meta.json           — метаданные: источник звука, длительность, время записи и т.п.
@@ -103,6 +103,12 @@ class Session:
     @property
     def mcp_log_path(self) -> Path:
         return self.root / "anytype_mcp.log"
+
+    @property
+    def audio_path(self) -> Path:
+        """Source-separated 16-bit WAV: system on left, microphone on right."""
+
+        return self.root / "audio_sources.wav"
 
     def save_meta(self) -> None:
         self.meta_path.write_text(json.dumps(self.meta.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")

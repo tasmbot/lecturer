@@ -16,7 +16,7 @@ import logging
 import time
 from datetime import datetime, timezone
 
-from lecturer.audio.capture import AudioSourceMode, device_name_for_mode
+from lecturer.audio.capture import AudioSourceMode, build_capture_plan
 from lecturer.config import settings
 from lecturer.export.anytype_client import AnytypeExporter, LectureNoteProperties
 from lecturer.session import Session, SessionLock
@@ -53,7 +53,8 @@ def _log_full_exception(exc: BaseException, prefix: str = "") -> None:
 
 
 class Pipeline:
-    def __init__(self, source_mode: AudioSourceMode = AudioSourceMode.SCREEN):
+    def __init__(self, source_mode=AudioSourceMode.SCREEN, detected_device=None):
+        self.detected_device = detected_device
         self.source_mode = source_mode
         self.session = Session.create(source_mode=source_mode.value)
         self.lock = SessionLock()
@@ -110,8 +111,15 @@ class Pipeline:
         return self.session
 
     def _run_transcription(self) -> None:
-        device_name = device_name_for_mode(self.source_mode)
-        self.transcriber = RealtimeTranscriber(device_name=device_name)
+        capture_plan = build_capture_plan(
+            self.source_mode,
+            detected_device=self.detected_device,
+        )
+        audio_path = self.session.audio_path if settings.audio.save_source_audio else None
+        self.transcriber = RealtimeTranscriber(
+            capture_plan=capture_plan,
+            audio_path=audio_path,
+        )
 
         t0 = time.monotonic()
         result = self.transcriber.start()  # блокирует до stop()

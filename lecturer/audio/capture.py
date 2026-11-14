@@ -1,44 +1,58 @@
-"""
-Работа с аудиоустройствами и запись в WAV.
+"""CoreAudio device selection and logical capture plans.
 
-Поддерживает три режима источника (см. AudioSourceMode):
-  - screen: только системный звук через BlackHole
-  - mic:    только микрофон
-  - both:   экран + микрофон одновременно через Aggregate Device
+Playback and capture are deliberately separate concepts:
 
-Для режима "both" нужно один раз настроить Aggregate Device в
-Audio MIDI Setup.app: добавить BlackHole 2ch и встроенный микрофон в
-одно виртуальное устройство и указать его имя в LECTURER_AGGREGATE_DEVICE.
-Без этого шага sounddevice видит BlackHole и микрофон как два раздельных
-устройства и свести их в один поток нельзя.
+* ``Lecturer - AirPods`` / ``Lecturer - Screen`` are Multi-Output Devices.
+  They route meeting audio to BlackHole and headphones/speakers.
+* ``BlackHole 2ch``, a microphone, and ``Lecturer Aggregate`` are inputs.
+  Only these devices may be opened through :class:`sounddevice.InputStream`.
 """
 
 from __future__ import annotations
 
 import enum
 import logging
-import os
-import queue
-import sys
-import wave
 from dataclasses import dataclass
 
 import sounddevice as sd
 
+from lecturer.audio.device_detector import detect_source_mode
 from lecturer.config import AudioConfig, settings
 
 logger = logging.getLogger(__name__)
 
 
 class AudioSourceMode(str, enum.Enum):
+    """What should be captured, independent from the playback destination."""
+
     SCREEN = "screen"
     MIC = "mic"
     BOTH = "both"
 
 
-def device_name_for_mode(mode: AudioSourceMode, audio_cfg: AudioConfig = settings.audio) -> str:
-    """Возвращает имя sounddevice-устройства для выбранного режима записи."""
+@dataclass(frozen=True)
+class AudioCapturePlan:
+    """A device plus the channel layout needed to build source stems."""
 
+    mode: AudioSourceMode
+    device_name: str
+    input_channels: int
+    mic_channels: tuple[int, ...] = ()
+    system_channels: tuple[int, ...] = ()
+    capture_sample_rate: int = 0  # 0 = native CoreAudio rate
+    mic_gain: float = 1.0
+    system_gain: float = 1.0
+
+
+def device_name_for_mode(
+    mode: AudioSourceMode,
+    audio_cfg: AudioConfig = settings.audio,
+    detected_device: str | None = None,
+) -> str:
+    """Return an *input* device for a logical source mode."""
+
+    if detected_device:
+        return detected_device
     if mode is AudioSourceMode.SCREEN:
         return audio_cfg.screen_device_name
     if mode is AudioSourceMode.MIC:
@@ -48,100 +62,161 @@ def device_name_for_mode(mode: AudioSourceMode, audio_cfg: AudioConfig = setting
     raise ValueError(f"Неизвестный режим источника звука: {mode}")
 
 
-def list_input_devices() -> list[dict]:
-    """Список всех входных аудиоустройств, видимых sounddevice."""
+def build_capture_plan(
+    mode: AudioSourceMode,
+    audio_cfg: AudioConfig = settings.audio,
+    detected_device: str | None = None,
+) -> AudioCapturePlan:
+    """Build the channel router configuration for ``mode``.
 
-    devices = sd.query_devices()
+    Aggregate channel numbers are zero-based and configurable because their
+    order is defined in Audio MIDI Setup, not by Lecturer.
+    """
+
+    device_name = device_name_for_mode(mode, audio_cfg, detected_device)
+    if mode is AudioSourceMode.SCREEN:
+        return AudioCapturePlan(
+            mode=mode,
+            device_name=device_name,
+            input_channels=2,
+            system_channels=(0, 1),
+            capture_sample_rate=audio_cfg.capture_sample_rate,
+            system_gain=audio_cfg.system_gain,
+        )
+    if mode is AudioSourceMode.MIC:
+        return AudioCapturePlan(
+            mode=mode,
+            device_name=device_name,
+            input_channels=1,
+            mic_channels=(0,),
+            capture_sample_rate=audio_cfg.capture_sample_rate,
+            mic_gain=audio_cfg.mic_gain,
+        )
+
+    all_channels = (
+        audio_cfg.aggregate_mic_channels + audio_cfg.aggregate_system_channels
+    )
+    if not all_channels or min(all_channels) < 0:
+        raise ValueError("Aggregate channel indexes must be non-negative")
+    return AudioCapturePlan(
+        mode=mode,
+        device_name=device_name,
+        input_channels=max(all_channels) + 1,
+        mic_channels=audio_cfg.aggregate_mic_channels,
+        system_channels=audio_cfg.aggregate_system_channels,
+        capture_sample_rate=audio_cfg.capture_sample_rate,
+        mic_gain=audio_cfg.mic_gain,
+        system_gain=audio_cfg.system_gain,
+    )
+
+
+def auto_detect_mode(
+    audio_cfg: AudioConfig = settings.audio,
+) -> tuple[AudioSourceMode, str]:
+    """Resolve capture mode/device from the current macOS output route."""
+
+    fallback_mode = AudioSourceMode(audio_cfg.source_mode)
+    fallback_device = device_name_for_mode(fallback_mode, audio_cfg)
+    mode_str, device_name = detect_source_mode(
+        audio_cfg.device_mode_map,
+        fallback_mode=fallback_mode.value,
+        fallback_device=fallback_device,
+    )
+    mode = AudioSourceMode(mode_str)
+    logger.info("Автоопределён режим: %s, устройство: %s", mode.value, device_name)
+    return mode, device_name
+
+
+def list_audio_devices() -> list[dict]:
+    """Return compact information about every CoreAudio device."""
+
     return [
-        {"index": idx, "name": d["name"], "max_input_channels": d["max_input_channels"]}
-        for idx, d in enumerate(devices)
-        if d["max_input_channels"] > 0
+        {
+            "index": idx,
+            "name": device["name"],
+            "max_input_channels": int(device["max_input_channels"]),
+            "max_output_channels": int(device["max_output_channels"]),
+            "default_samplerate": int(device["default_samplerate"]),
+        }
+        for idx, device in enumerate(sd.query_devices())
     ]
 
 
+def list_input_devices() -> list[dict]:
+    return [d for d in list_audio_devices() if d["max_input_channels"] > 0]
+
+
 def find_audio_device(device_name: str) -> int | None:
-    """
-    Ищет входное устройство по (под)строке имени. Регистронезависимо,
-    совпадение по вхождению — так что "blackhole" найдёт "BlackHole 2ch".
-    """
+    """Find an input device, preferring an exact name over a unique partial match."""
 
-    devices = sd.query_devices()
+    devices = list_audio_devices()
+    inputs = [d for d in devices if d["max_input_channels"] > 0]
+    needle = device_name.casefold()
 
-    for idx, device in enumerate(devices):
-        if device_name.lower() in device["name"].lower() and device["max_input_channels"] > 0:
-            logger.info("Найдено устройство [%s]: %s", idx, device["name"])
-            return idx
+    exact = [d for d in inputs if d["name"].casefold() == needle]
+    if exact:
+        return exact[0]["index"]
 
-    logger.warning("Устройство '%s' не найдено.", device_name)
-    for d in list_input_devices():
-        logger.warning("  [%s] %s (inputs: %s)", d["index"], d["name"], d["max_input_channels"])
+    partial = [d for d in inputs if needle in d["name"].casefold()]
+    if len(partial) == 1:
+        return partial[0]["index"]
+    if len(partial) > 1:
+        names = ", ".join(d["name"] for d in partial)
+        raise ValueError(
+            f"Имя входного устройства '{device_name}' неоднозначно: {names}. "
+            "Укажите точное имя в .env."
+        )
 
+    # CoreAudio localizes built-in device names. A config written on an
+    # English system ("MacBook Pro Microphone") must still find
+    # "Микрофон MacBook Pro" on a Russian system.
+    ignored_words = {"microphone", "mic", "микрофон"}
+    stable_words = [word for word in needle.split() if word not in ignored_words]
+    localized = [
+        d
+        for d in inputs
+        if stable_words and all(word in d["name"].casefold() for word in stable_words)
+    ]
+    if len(localized) == 1:
+        logger.info("Сопоставлено локализованное устройство: %s", localized[0]["name"])
+        return localized[0]["index"]
+
+    output_only = [d for d in devices if d["name"].casefold() == needle]
+    if output_only:
+        logger.error(
+            "Устройство '%s' имеет 0 входных каналов. Это выход, а не источник записи.",
+            device_name,
+        )
+    else:
+        logger.error("Входное устройство '%s' не найдено.", device_name)
     return None
 
 
-@dataclass
-class RecordedFile:
-    path: str
-    size_bytes: int
+def validate_capture_plan(plan: AudioCapturePlan) -> tuple[int, int]:
+    """Validate a plan and return ``(device_id, actual_sample_rate)``."""
 
-
-def record_audio(
-    output_file: str,
-    device_name: str,
-    sample_rate: int = 16000,
-    channels: int = 1,
-    stop_event=None,
-) -> RecordedFile | None:
-    """
-    Синхронная запись в WAV до Ctrl+C или до срабатывания stop_event
-    (threading.Event) — используется, когда запись нужно остановить
-    программно (например по сигналу от CLI-команды stop).
-    """
-
-    device_id = find_audio_device(device_name)
+    device_id = find_audio_device(plan.device_name)
     if device_id is None:
-        return None
+        available = ", ".join(d["name"] for d in list_input_devices()) or "нет"
+        raise ValueError(
+            f"Устройство записи '{plan.device_name}' недоступно. "
+            f"Доступные входы: {available}"
+        )
 
-    audio_queue: queue.Queue = queue.Queue()
+    device = sd.query_devices(device_id)
+    available_channels = int(device["max_input_channels"])
+    if available_channels < plan.input_channels:
+        raise ValueError(
+            f"'{plan.device_name}' имеет {available_channels} входных каналов, "
+            f"но для режима {plan.mode.value} требуется {plan.input_channels}. "
+            "Проверьте порядок устройств в Audio MIDI Setup."
+        )
 
-    def callback(indata, frames, time_info, status):
-        if status:
-            print(status, file=sys.stderr)
-        audio_queue.put(indata.copy())
-
-    logger.info("Начало записи: устройство=%s, sample_rate=%s, каналы=%s", device_name, sample_rate, channels)
-
-    try:
-        with wave.open(output_file, "wb") as wav_file:
-            wav_file.setnchannels(channels)
-            wav_file.setsampwidth(2)
-            wav_file.setframerate(sample_rate)
-
-            with sd.InputStream(
-                samplerate=sample_rate,
-                device=device_id,
-                channels=channels,
-                dtype="int16",
-                callback=callback,
-            ):
-                while stop_event is None or not stop_event.is_set():
-                    try:
-                        data = audio_queue.get(timeout=0.2)
-                    except queue.Empty:
-                        continue
-                    wav_file.writeframes(data.tobytes())
-
-    except KeyboardInterrupt:
-        logger.info("Запись остановлена (Ctrl+C).")
-    except Exception as e:
-        logger.error("Ошибка записи: %s", e)
-        return None
-
-    if not os.path.exists(output_file):
-        logger.error("WAV-файл не создан.")
-        return None
-
-    file_size = os.path.getsize(output_file)
-    logger.info("Файл сохранён: %s (%.2f MB)", output_file, file_size / 1024 / 1024)
-
-    return RecordedFile(path=output_file, size_bytes=file_size)
+    sample_rate = plan.capture_sample_rate or int(device["default_samplerate"])
+    sd.check_input_settings(
+        device=device_id,
+        channels=plan.input_channels,
+        samplerate=sample_rate,
+        dtype="float32",
+    )
+    return device_id, sample_rate
