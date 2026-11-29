@@ -53,7 +53,9 @@ def _log_full_exception(exc: BaseException, prefix: str = "") -> None:
 
 
 class Pipeline:
-    def __init__(self, source_mode=AudioSourceMode.SCREEN, detected_device=None):
+    def __init__(self, source_mode=AudioSourceMode.SCREEN, detected_device=None, on_event=None):
+        self.on_event = on_event or (lambda **event: None)
+        self._stop_requested = False
         self.detected_device = detected_device
         self.source_mode = source_mode
         self.session = Session.create(source_mode=source_mode.value)
@@ -64,15 +66,19 @@ class Pipeline:
         """Вызывается из обработчика сигнала — прерывает запись/транскрипцию,
         после чего run() сам доходит до суммаризации и экспорта."""
 
+        self._stop_requested = True
         if self.transcriber is not None:
             self.transcriber.stop()
 
     def run(self) -> Session:
         self.lock.acquire(self.session.root)
         try:
+            self.on_event(event="state", state="starting", session=str(self.session.root))
             self._run_transcription()
+            self.on_event(event="state", state="summarizing")
             self._run_summarization()
             self.session.archive_outputs()
+            self.on_event(event="state", state="exporting")
             self._run_export()
         finally:
             self.session.meta.finished_at = datetime.now(timezone.utc).isoformat()
@@ -81,6 +87,9 @@ class Pipeline:
             self.lock.release()
 
         logger.info("Готово. Результаты: %s", self.session.root)
+        self.on_event(event="completed", summary_path=str(self.session.summary_path),
+                      session=str(self.session.root),
+                      anytype_object_id=self.session.meta.anytype_object_id)
         return self.session
 
     def run_from_existing_transcript(
@@ -119,7 +128,10 @@ class Pipeline:
         self.transcriber = RealtimeTranscriber(
             capture_plan=capture_plan,
             audio_path=audio_path,
+            on_ready=lambda: self.on_event(event="state", state="recording"),
         )
+        if self._stop_requested:
+            self.transcriber.stop()
 
         t0 = time.monotonic()
         result = self.transcriber.start()  # блокирует до stop()
@@ -156,6 +168,7 @@ class Pipeline:
     def _run_summarization(self) -> None:
         text = self.session.transcript_path.read_text(encoding="utf-8")
         if not text.strip():
+            self.on_event(event="warning", message="Речь не распознана. Конспект не создан; проверьте источники звука.")
             logger.warning("Транскрипт пуст — суммаризация пропущена.")
             return
 
@@ -217,6 +230,7 @@ class Pipeline:
             )
             logger.info("Экспорт завершён за %.1f сек.", self.session.meta.export_sec)
         except Exception as e:
+            self.on_event(event="warning", message=f"Экспорт в Anytype не удался: {e}. Конспект сохранён локально.")
             self.session.meta.export_sec = round(time.monotonic() - t0, 1)
             logger.error("Экспорт в Anytype не удался. summary.md сохранён локально: %s", self.session.summary_path)
             _log_full_exception(e)

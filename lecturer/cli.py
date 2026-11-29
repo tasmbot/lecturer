@@ -55,6 +55,26 @@ def _setup_logging(verbose: bool) -> None:
 
 
 def cmd_start(args: argparse.Namespace) -> int:
+    if args.events_json:
+        # Reserve the original stdout for JSONL. Model streaming and legacy
+        # print calls go to stderr, so they cannot corrupt the UI protocol.
+        import contextlib
+
+        protocol = sys.stdout
+        def emit(**event):
+            print(json.dumps(event, ensure_ascii=False), file=protocol, flush=True)
+
+        with contextlib.redirect_stdout(sys.stderr):
+            try:
+                return _start_pipeline(args, emit)
+            except Exception as exc:
+                emit(event="error", message=str(exc))
+                logging.getLogger(__name__).exception("Pipeline failed")
+                return 1
+    return _start_pipeline(args, lambda **event: None)
+
+
+def _start_pipeline(args, emit) -> int:
     if args.source is None:
         mode, detected_device = auto_detect_mode()
     else:
@@ -63,9 +83,10 @@ def cmd_start(args: argparse.Namespace) -> int:
 
     route_error = validate_output_route(mode, output_profile=args.output_profile)
     if route_error:
+        emit(event="error", message=route_error)
         logging.getLogger("lecturer.cli").error(route_error)
         return 1
-    pipeline = Pipeline(source_mode=mode, detected_device=detected_device)
+    pipeline = Pipeline(source_mode=mode, detected_device=detected_device, on_event=emit)
 
     def _on_signal(signum, _frame):
         logging.getLogger("lecturer.cli").info("Получен сигнал остановки, завершаю запись...")
@@ -77,6 +98,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     try:
         session = pipeline.run()
     except RuntimeError as e:
+        emit(event="error", message=str(e))
         # например "уже идёт запись"
         logging.getLogger("lecturer.cli").error(str(e))
         return 1
@@ -389,6 +411,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="ожидаемый Multi-Output Device (по умолчанию проверяется автоматически)",
     )
     start.set_defaults(func=cmd_start)
+    start.add_argument("--events-json", action="store_true", help="JSONL events for the menu bar app")
 
     stop = sub.add_parser("stop", help="остановить текущую запись", parents=[verbose_parent])
     stop.set_defaults(func=cmd_stop)

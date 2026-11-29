@@ -62,6 +62,7 @@ class RealtimeTranscriber:
         sample_rate: int = settings.audio.sample_rate,
         audio_path: Path | None = None,
         on_segment=None,
+        on_ready=None,
     ):
         self.capture_plan = capture_plan
         self.device_name = capture_plan.device_name
@@ -69,6 +70,7 @@ class RealtimeTranscriber:
         self.sample_rate = sample_rate
         self.audio_path = audio_path
         self.on_segment = on_segment
+        self.on_ready = on_ready
 
         self._stop_event = threading.Event()
         self.result = TranscriptResult()
@@ -195,6 +197,8 @@ class RealtimeTranscriber:
                 dtype="float32",
                 callback=callback,
             ):
+                if self.on_ready and not self._stop_event.is_set():
+                    self.on_ready()
                 while not self._stop_event.is_set():
                     try:
                         frames = audio_queue.get(timeout=0.2)
