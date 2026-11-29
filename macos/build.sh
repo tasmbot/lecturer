@@ -1,10 +1,10 @@
 #!/bin/bash
-# Stage 1: a native shell linked to this checkout and its existing Python venv.
+# Local native shell linked to this checkout and its existing Python venv.
 set -euo pipefail
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_DIR="$REPO_DIR/dist/Lecturer.app"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
-swiftc -swift-version 5 "$REPO_DIR/macos/Lecturer.swift" -o "$APP_DIR/Contents/MacOS/Lecturer" -framework AppKit -framework SwiftUI
+swiftc -swift-version 5 -target "$(uname -m)-apple-macos13.0" "$REPO_DIR/macos/Lecturer.swift" -o "$APP_DIR/Contents/MacOS/Lecturer" -framework AppKit -framework SwiftUI
 "$REPO_DIR/.venv/bin/python" - "$APP_DIR" "$REPO_DIR" <<'PY'
 import plistlib
 import sys
@@ -17,7 +17,8 @@ with (Path(app) / 'Contents/Info.plist').open('wb') as stream:
         'CFBundleName': 'Lecturer',
         'CFBundleExecutable': 'Lecturer',
         'CFBundlePackageType': 'APPL',
-        'CFBundleShortVersionString': '0.2.0',
+        'CFBundleShortVersionString': '0.3.0',
+        'CFBundleVersion': '3',
         'LSMinimumSystemVersion': '13.0',
         'LSUIElement': True,
         'NSMicrophoneUsageDescription': 'Lecturer records your microphone to transcribe meetings.',

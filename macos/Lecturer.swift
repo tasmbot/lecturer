@@ -3,9 +3,11 @@
 import AppKit
 import SwiftUI
 import Darwin
+import ServiceManagement
+import UserNotifications
 
 @MainActor
-final class Controller: NSObject, ObservableObject, NSApplicationDelegate {
+final class Controller: NSObject, ObservableObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     @Published var state = "Готов к записи"
     @Published var source = UserDefaults.standard.string(forKey: "source") ?? "both"
     @Published var busy = false
@@ -21,6 +23,10 @@ final class Controller: NSObject, ObservableObject, NSApplicationDelegate {
     var completed = false
     var buffer = Data()
     var logHandle: FileHandle?
+    var settingsWindow: NSWindow?
+    @Published var atLogin = false
+    @Published var settingsMessage = ""
+    @Published var notificationStatus = "Не проверено"
     let root = (Bundle.main.object(forInfoDictionaryKey: "LecturerRepository") as? String) ?? ""
     var logURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -29,6 +35,8 @@ final class Controller: NSObject, ObservableObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        UNUserNotificationCenter.current().delegate = self
+        refreshPreferencesStatus()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.image = NSImage(systemSymbolName: "waveform.circle", accessibilityDescription: "Lecturer")
         item.button?.target = self
@@ -62,6 +70,26 @@ final class Controller: NSObject, ObservableObject, NSApplicationDelegate {
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONPATH"] = root
+        // Only explicit GUI overrides win over .env; empty fields inherit it.
+        for (key, variable) in [
+            "microphone": "LECTURER_MIC_DEVICE",
+            "sessionsRoot": "LECTURER_SESSIONS_ROOT",
+            "whisperModel": "LECTURER_WHISPER_MODEL_PATH",
+            "language": "LECTURER_WHISPER_LANGUAGE",
+            "micGain": "LECTURER_MIC_GAIN",
+            "systemGain": "LECTURER_SYSTEM_GAIN",
+        ] {
+            let value = UserDefaults.standard.string(forKey: key)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !value.isEmpty { env[variable] = value }
+        }
+        let exportChoice = UserDefaults.standard.string(forKey: "anytypeExport") ?? "inherit"
+        if exportChoice != "inherit" { env["LECTURER_ANYTYPE_ENABLED"] = exportChoice }
+        for key in ["LECTURER_MIC_GAIN", "LECTURER_SYSTEM_GAIN"] {
+            if let raw = env[key], Double(raw).map({ $0.isFinite && $0 >= 0 }) != true {
+                problem = "Усиление должно быть неотрицательным числом (например 1.0)."
+                return
+            }
+        }
         process.environment = env
         let pipe = Pipe()
         process.standardOutput = pipe
@@ -93,6 +121,11 @@ final class Controller: NSObject, ObservableObject, NSApplicationDelegate {
                         self.state = "Ошибка"
                         if self.problem.isEmpty { self.problem = "Процесс завершился без результата. Откройте журнал." }
                     }
+                    self.notify(
+                        title: self.completed ? (self.problem.isEmpty ? "Конспект готов" : "Обработка завершена с предупреждением") : "Ошибка Lecturer",
+                        body: self.problem.isEmpty ? "Нажмите, чтобы открыть результат записи." : self.problem,
+                        path: self.completed ? (FileManager.default.fileExists(atPath: self.summary) ? self.summary : (self.summary as NSString).deletingLastPathComponent) : self.logURL.path
+                    )
                     self.worker = nil
                     try? self.logHandle?.close(); self.logHandle = nil
                     self.item.button?.image = NSImage(systemSymbolName: "waveform.circle", accessibilityDescription: "Lecturer")
@@ -102,6 +135,7 @@ final class Controller: NSObject, ObservableObject, NSApplicationDelegate {
             worker = nil; busy = false; canStop = false
             state = "Не удалось запустить"; problem = error.localizedDescription
             try? logHandle?.close(); logHandle = nil
+            notify(title: "Не удалось запустить запись", body: problem, path: logURL.path)
         }
     }
 
@@ -147,6 +181,83 @@ final class Controller: NSObject, ObservableObject, NSApplicationDelegate {
 
     func open(_ path: String) { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
 
+    func showSettings() {
+        popover.performClose(nil)
+        refreshPreferencesStatus()
+        if settingsWindow == nil {
+            let window = NSWindow(contentViewController: NSHostingController(rootView: PreferencesPanel(model: self)))
+            window.title = "Настройки Lecturer"
+            window.styleMask = [.titled, .closable, .miniaturizable]
+            window.isReleasedWhenClosed = false
+            window.center()
+            settingsWindow = window
+        }
+        settingsWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func refreshPreferencesStatus() {
+        atLogin = SMAppService.mainApp.status == .enabled
+        UNUserNotificationCenter.current().getNotificationSettings { result in
+            let label: String
+            switch result.authorizationStatus {
+            case .authorized, .provisional, .ephemeral: label = "Разрешены"
+            case .denied: label = "Отключены в macOS"
+            default: label = "Разрешение ещё не запрошено"
+            }
+            DispatchQueue.main.async { self.notificationStatus = label }
+        }
+    }
+
+    func setLogin(_ enabled: Bool) {
+        // Login registration must refer to a stable installed app, not dist/.
+        guard !enabled || Bundle.main.bundleURL.path.hasPrefix("/Applications/") || Bundle.main.bundleURL.path.hasPrefix(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/").path) else {
+            settingsMessage = "Сначала скопируйте Lecturer.app в Applications и запустите именно эту копию."
+            return
+        }
+        do {
+            if enabled { try SMAppService.mainApp.register() }
+            else { try SMAppService.mainApp.unregister() }
+            settingsMessage = SMAppService.mainApp.status == .requiresApproval
+                ? "Разрешите автозапуск в настройках macOS → Основные → Объекты входа."
+                : "Настройка автозапуска сохранена."
+        } catch { settingsMessage = error.localizedDescription }
+        refreshPreferencesStatus()
+    }
+
+    func enableNotifications() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, error in
+            DispatchQueue.main.async {
+                if let error { self.settingsMessage = error.localizedDescription }
+                self.refreshPreferencesStatus()
+            }
+        }
+    }
+
+    func notify(title: String, body: String, path: String) {
+        guard UserDefaults.standard.bool(forKey: "notificationsEnabled") else { return }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        content.userInfo = ["path": path]
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)) { error in
+            if let error { NSLog("Lecturer notification: %@", error.localizedDescription) }
+        }
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound])
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
+        let path = response.notification.request.content.userInfo["path"] as? String
+        DispatchQueue.main.async {
+            if let path, !path.isEmpty { self.open(path) }
+        }
+        completionHandler()
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if busy {
             let alert = NSAlert()
@@ -187,8 +298,76 @@ struct Panel: View {
             Button("Открыть папку последней записи") { model.open((model.summary as NSString).deletingLastPathComponent) }
                 .disabled(model.summary.isEmpty)
             Button("Открыть журнал") { model.open(model.logURL.path) }
+            Button("Настройки…") { model.showSettings() }
             Button("Выход") { NSApp.terminate(nil) }
         }.padding(18).frame(width: 340)
+    }
+}
+
+struct PreferencesPanel: View {
+    @ObservedObject var model: Controller
+    @AppStorage("microphone") var microphone = ""
+    @AppStorage("sessionsRoot") var sessionsRoot = ""
+    @AppStorage("whisperModel") var whisperModel = ""
+    @AppStorage("language") var language = ""
+    @AppStorage("micGain") var micGain = ""
+    @AppStorage("systemGain") var systemGain = ""
+    @AppStorage("anytypeExport") var anytypeExport = "inherit"
+    @AppStorage("notificationsEnabled") var notificationsEnabled = false
+
+    func chooseFolder(_ assign: (String) -> Void) {
+        let picker = NSOpenPanel()
+        picker.canChooseDirectories = true; picker.canChooseFiles = false
+        picker.allowsMultipleSelection = false; picker.canCreateDirectories = true
+        if picker.runModal() == .OK, let url = picker.url { assign(url.path) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Настройки записи").font(.title2).bold()
+            Text("Изменения сохраняются автоматически и применяются к следующей записи. Пустые поля используют значения из .env.")
+                .font(.caption).foregroundStyle(.secondary)
+            Group {
+                TextField("Микрофон (режим «Микрофон»)", text: $microphone)
+                Text("Для двух источников используется Aggregate из .env; порядок каналов настраивается там же.")
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    TextField("Папка сессий", text: $sessionsRoot)
+                    Button("Выбрать…") { chooseFolder { sessionsRoot = $0 } }
+                }
+                HStack {
+                    TextField("Папка модели Whisper", text: $whisperModel)
+                    Button("Выбрать…") { chooseFolder { whisperModel = $0 } }
+                }
+                TextField("Язык Whisper (ru, en…)", text: $language)
+                HStack {
+                    TextField("Усиление микрофона (1.0)", text: $micGain)
+                    TextField("Усиление системы (1.0)", text: $systemGain)
+                }
+                Picker("Экспорт в Anytype", selection: $anytypeExport) {
+                    Text("Из .env").tag("inherit")
+                    Text("Включён").tag("true")
+                    Text("Выключен").tag("false")
+                }
+            }.disabled(model.busy)
+            Divider()
+            Toggle("Открывать при входе в macOS", isOn: Binding(get: { model.atLogin }, set: { model.setLogin($0) }))
+            Toggle("Уведомлять о результате", isOn: Binding(get: { notificationsEnabled }, set: {
+                notificationsEnabled = $0
+                if $0 { model.enableNotifications() }
+            }))
+            HStack {
+                Text("Уведомления: \(model.notificationStatus)").font(.caption)
+                Button("Разрешить…") { model.enableNotifications() }
+                Button("Тест") { model.notify(title: "Lecturer", body: "Уведомления работают.", path: model.logURL.deletingLastPathComponent().path) }
+                    .disabled(!notificationsEnabled)
+            }
+            if !model.settingsMessage.isEmpty { Text(model.settingsMessage).font(.caption).foregroundStyle(.secondary) }
+            HStack {
+                Button("Открыть .env") { model.open(model.root + "/.env") }
+                Button("Обновить статус") { model.refreshPreferencesStatus() }
+            }
+        }.padding(22).frame(width: 560)
     }
 }
 
