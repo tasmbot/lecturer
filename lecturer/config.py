@@ -63,6 +63,7 @@ def _env_int_tuple(name: str, default: tuple[int, ...]) -> tuple[int, ...]:
 
 @dataclass(frozen=True)
 class AudioConfig:
+    capture_backend: str = _env("LECTURER_CAPTURE_BACKEND", "blackhole")
     # Источник звука по умолчанию (если --source не передан и автодетект не сработал)
     source_mode: str = _env("LECTURER_AUDIO_SOURCE", "screen")
 

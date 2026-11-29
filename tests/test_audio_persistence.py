@@ -37,7 +37,8 @@ def test_pipeline_only_supplies_audio_path_when_enabled(monkeypatch, tmp_path, s
             captured.update(kwargs)
 
         def start(self):
-            return SimpleNamespace(text="speech", duration_seconds=1, segments=[1])
+            self.result = SimpleNamespace(text="speech", duration_seconds=1, segments=[1])
+            return self.result
 
     monkeypatch.setattr(orchestrator, "RealtimeTranscriber", Transcriber)
     monkeypatch.setattr(orchestrator, "settings", replace(

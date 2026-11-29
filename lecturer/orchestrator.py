@@ -134,7 +134,11 @@ class Pipeline:
             self.transcriber.stop()
 
         t0 = time.monotonic()
-        result = self.transcriber.start()  # блокирует до stop()
+        try:
+            result = self.transcriber.start()  # блокирует до stop()
+        finally:
+            # Keep recognized speech even if a device or permission disappears.
+            self.session.transcript_path.write_text(self.transcriber.result.text, encoding="utf-8")
         transcription_real_time = time.monotonic() - t0
 
         self.session.transcript_path.write_text(result.text, encoding="utf-8")

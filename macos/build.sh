@@ -19,6 +19,10 @@ if [[ "$MODE" == "--standalone" ]]; then
     cp -R "$STAGING_DIR/python/LecturerWorker.app" "$APP_DIR/Contents/Helpers/"
 fi
 cp "$REPO_DIR/.env.example" "$APP_DIR/Contents/Resources/Config.example"
+cp "$REPO_DIR/THIRD_PARTY_NOTICES.md" "$APP_DIR/Contents/Resources/THIRD_PARTY_NOTICES.md"
+mkdir -p "$APP_DIR/Contents/Helpers"
+swiftc -swift-version 5 -target "$(uname -m)-apple-macos13.0" "$REPO_DIR/macos/Capture.swift" -o "$APP_DIR/Contents/Helpers/LecturerCapture" -framework AVFoundation -framework CoreAudio
+codesign --force --sign - --identifier com.lecturer.capture.dev "$APP_DIR/Contents/Helpers/LecturerCapture"
 ICONSET="$STAGING_DIR/Lecturer.iconset"
 mkdir -p "$ICONSET"
 swift "$REPO_DIR/macos/Icon.swift" "$STAGING_DIR/icon.png"
@@ -41,12 +45,13 @@ with (Path(app) / 'Contents/Info.plist').open('wb') as stream:
         'CFBundleName': 'Lecturer',
         'CFBundleExecutable': 'Lecturer',
         'CFBundlePackageType': 'APPL',
-        'CFBundleShortVersionString': '0.4.0',
-        'CFBundleVersion': '4',
+        'CFBundleShortVersionString': '0.5.0',
+        'CFBundleVersion': '5',
         'CFBundleIconFile': 'Lecturer.icns',
         'LSMinimumSystemVersion': '13.0',
         'LSUIElement': True,
         'NSMicrophoneUsageDescription': 'Lecturer records your microphone to transcribe meetings.',
+        'NSAudioCaptureUsageDescription': 'Lecturer records system audio to transcribe the other side of a meeting.',
         **({'LecturerRepository': repo} if mode == '--local' else {}),
     }, stream)
 PY

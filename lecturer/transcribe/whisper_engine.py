@@ -9,6 +9,7 @@ import threading
 import time
 import wave
 from dataclasses import dataclass, field
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +18,7 @@ from faster_whisper import WhisperModel
 
 from lecturer.audio.capture import AudioCapturePlan, validate_capture_plan
 from lecturer.audio.mixer import AudioFrameMixer, float_to_pcm16, resample_audio
+from lecturer.audio.native import NativeInputStream
 from lecturer.config import WhisperConfig, settings
 
 logger = logging.getLogger(__name__)
@@ -76,9 +78,12 @@ class RealtimeTranscriber:
         self.result = TranscriptResult()
         self._model: WhisperModel | None = None
         self._auto_stopped = False
+        self.native_stream = None
 
     def stop(self) -> None:
         self._stop_event.set()
+        if self.native_stream:
+            self.native_stream.close()
 
     def _load_model(self) -> WhisperModel:
         import os
@@ -143,8 +148,17 @@ class RealtimeTranscriber:
     def start(self) -> TranscriptResult:
         """Block until ``stop()``, auto-stop, or ``KeyboardInterrupt``."""
 
-        device_id, capture_rate = validate_capture_plan(self.capture_plan)
         self._model = self._load_model()
+        if self._stop_event.is_set():
+            return self.result
+        if settings.audio.capture_backend == "native":
+            self.native_stream = NativeInputStream(self.capture_plan.mode.value, settings.audio.mic_device_name)
+            capture_rate = self.native_stream.prepare()
+            self.capture_plan = replace(self.capture_plan, input_channels=2,
+                                        system_channels=(0,), mic_channels=(1,))
+            device_id = None
+        else:
+            device_id, capture_rate = validate_capture_plan(self.capture_plan)
         mixer = AudioFrameMixer(self.capture_plan)
 
         capture_block_size = max(1, int(capture_rate * self.cfg.block_duration))
@@ -189,17 +203,22 @@ class RealtimeTranscriber:
         )
 
         try:
-            with sd.InputStream(
+            if self.native_stream:
+                self.native_stream.callback = callback
+                self.native_stream.blocksize = capture_block_size
+            with (self.native_stream or sd.InputStream(
                 samplerate=capture_rate,
                 blocksize=capture_block_size,
                 device=device_id,
                 channels=self.capture_plan.input_channels,
                 dtype="float32",
                 callback=callback,
-            ):
+            )):
                 if self.on_ready and not self._stop_event.is_set():
                     self.on_ready()
                 while not self._stop_event.is_set():
+                    if self.native_stream and self.native_stream.error:
+                        raise self.native_stream.error
                     try:
                         frames = audio_queue.get(timeout=0.2)
                     except queue.Empty:
@@ -258,6 +277,7 @@ class RealtimeTranscriber:
         except KeyboardInterrupt:
             logger.info("Остановка по Ctrl+C...")
         finally:
+            self.result.duration_seconds = total_audio_samples / self.sample_rate
             if stem_file is not None:
                 stem_file.close()
             if len(speech_buffer) > 0:

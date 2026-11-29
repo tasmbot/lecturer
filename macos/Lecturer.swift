@@ -90,6 +90,8 @@ final class Controller: NSObject, ObservableObject, NSApplicationDelegate, UNUse
         if bundledWorker == nil { env["PYTHONPATH"] = root }
         else { env.removeValue(forKey: "PYTHONPATH"); env.removeValue(forKey: "PYTHONHOME") }
         env["LECTURER_ENV_FILE"] = configURL.path
+        env["LECTURER_CAPTURE_BACKEND"] = UserDefaults.standard.string(forKey: "captureBackend") ?? "native"
+        env["LECTURER_NATIVE_HELPER"] = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/LecturerCapture").path
         // The GUI toggle is authoritative even if an imported .env enables WAV.
         env["LECTURER_SAVE_SOURCE_AUDIO"] = UserDefaults.standard.bool(forKey: "saveSourceAudio") ? "true" : "false"
         // Only explicit GUI overrides win over .env; empty fields inherit it.
@@ -315,6 +317,7 @@ final class Controller: NSObject, ObservableObject, NSApplicationDelegate, UNUse
 
 struct Panel: View {
     @ObservedObject var model: Controller
+    @AppStorage("captureBackend") var captureBackend = "native"
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Lecturer").font(.title2).bold()
@@ -324,7 +327,7 @@ struct Panel: View {
                 Text("Микрофон").tag("mic")
                 Text("Системный звук + микрофон").tag("both")
             }.disabled(model.busy)
-            Text("Для системного звука выберите выход Lecturer - Screen или Lecturer - AirPods в macOS.")
+            Text(captureBackend == "native" ? "Нативный захват: используйте обычные AirPods или динамики. Разрешите системное аудио при первом запуске." : "Для системного звука выберите выход Lecturer - Screen или Lecturer - AirPods в macOS.")
                 .font(.caption).foregroundStyle(.secondary)
             if model.busy {
                 Button(model.canStop ? "Остановить · \(model.elapsed / 60):\(String(format: "%02d", model.elapsed % 60))" : "Идёт обработка…") { model.stop() }
@@ -358,6 +361,7 @@ struct PreferencesPanel: View {
     @AppStorage("anytypeExport") var anytypeExport = "inherit"
     @AppStorage("notificationsEnabled") var notificationsEnabled = false
     @AppStorage("saveSourceAudio") var saveSourceAudio = false
+    @AppStorage("captureBackend") var captureBackend = "native"
 
     func chooseFolder(_ assign: (String) -> Void) {
         let picker = NSOpenPanel()
@@ -372,8 +376,12 @@ struct PreferencesPanel: View {
             Text("Изменения сохраняются автоматически и применяются к следующей записи. Пустые поля используют значения из .env.")
                 .font(.caption).foregroundStyle(.secondary)
             Group {
-                TextField("Микрофон (режим «Микрофон»)", text: $microphone)
-                Text("Для двух источников используется Aggregate из .env; порядок каналов настраивается там же.")
+                Picker("Захват аудио", selection: $captureBackend) {
+                    Text("Нативный CoreAudio (macOS 14.2+)").tag("native")
+                    Text("BlackHole (резервный)").tag("blackhole")
+                }
+                TextField("Микрофон (имя или default)", text: $microphone)
+                Text(captureBackend == "native" ? "Для обоих источников выберите физический микрофон. Встроенный микрофон MacBook сохраняет качество звука AirPods." : "Для двух источников используется Aggregate из .env; порядок каналов настраивается там же.")
                     .font(.caption).foregroundStyle(.secondary)
                 HStack {
                     TextField("Папка сессий", text: $sessionsRoot)

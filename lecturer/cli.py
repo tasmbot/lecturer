@@ -81,7 +81,8 @@ def _start_pipeline(args, emit) -> int:
         mode = AudioSourceMode(args.source)
         detected_device = None
 
-    route_error = validate_output_route(mode, output_profile=args.output_profile)
+    route_error = (validate_output_route(mode, output_profile=args.output_profile)
+                   if settings.audio.capture_backend != "native" else None)
     if route_error:
         emit(event="error", message=route_error)
         logging.getLogger("lecturer.cli").error(route_error)
