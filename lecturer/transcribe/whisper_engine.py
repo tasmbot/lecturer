@@ -65,6 +65,7 @@ class RealtimeTranscriber:
         audio_path: Path | None = None,
         on_segment=None,
         on_ready=None,
+        on_capture_state=None,
     ):
         self.capture_plan = capture_plan
         self.device_name = capture_plan.device_name
@@ -73,6 +74,7 @@ class RealtimeTranscriber:
         self.audio_path = audio_path
         self.on_segment = on_segment
         self.on_ready = on_ready
+        self.on_capture_state = on_capture_state
 
         self._stop_event = threading.Event()
         self.result = TranscriptResult()
@@ -152,8 +154,9 @@ class RealtimeTranscriber:
         if self._stop_event.is_set():
             return self.result
         if settings.audio.capture_backend == "native":
-            self.native_stream = NativeInputStream(self.capture_plan.mode.value, settings.audio.mic_device_name)
+            self.native_stream = NativeInputStream(self.capture_plan.mode.value, settings.audio.mic_device_name, on_state=self.on_capture_state)
             capture_rate = self.native_stream.prepare()
+            self.device_name = "CoreAudio native"
             self.capture_plan = replace(self.capture_plan, input_channels=2,
                                         system_channels=(0,), mic_channels=(1,))
             device_id = None
@@ -171,13 +174,14 @@ class RealtimeTranscriber:
             else 0
         )
 
-        audio_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=100)
+        audio_queue: queue.Queue[tuple[np.ndarray, bool]] = queue.Queue(maxsize=100)
 
         def callback(indata, frames, time_info, status):
-            if status:
+            reconnect_gap = isinstance(status, str) and status == "reconnect_gap"
+            if status and not reconnect_gap:
                 print(f"Audio status: {status}", file=sys.stderr)
             try:
-                audio_queue.put_nowait(indata.copy())
+                audio_queue.put_nowait((indata.copy(), reconnect_gap))
             except queue.Full:
                 logger.error("Audio queue overflow: dropping one block")
 
@@ -220,7 +224,7 @@ class RealtimeTranscriber:
                     if self.native_stream and self.native_stream.error:
                         raise self.native_stream.error
                     try:
-                        frames = audio_queue.get(timeout=0.2)
+                        frames, reconnect_gap = audio_queue.get(timeout=0.2)
                     except queue.Empty:
                         continue
 
@@ -233,6 +237,14 @@ class RealtimeTranscriber:
                         stem_file.writeframes(float_to_pcm16(stems).tobytes())
 
                     total_audio_samples += len(mixed)
+                    if reconnect_gap:
+                        if len(speech_buffer):
+                            self._process_segment(speech_buffer, total_audio_samples - len(mixed), min_speech_samples)
+                        speech_buffer = np.array([], dtype=np.float32)
+                        recording_speech = False
+                        silence_counter = 0
+                        no_speech_samples = 0
+                        continue
                     rms = float(np.sqrt(np.mean(np.square(mixed))))
                     is_speech = rms > self.cfg.silence_threshold
 

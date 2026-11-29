@@ -36,17 +36,23 @@ swiftc -swift-version 5 -target "$(uname -m)-apple-macos13.0" "$REPO_DIR/macos/L
 "$REPO_DIR/.venv/bin/python" - "$APP_DIR" "$REPO_DIR" "$MODE" <<'PY'
 import plistlib
 import sys
+import wave
 from pathlib import Path
 
 app, repo, mode = sys.argv[1:]
+with wave.open(str(Path(app) / 'Contents/Resources/Silence.wav'), 'wb') as silence:
+    silence.setnchannels(2)
+    silence.setsampwidth(2)
+    silence.setframerate(48000)
+    silence.writeframes(bytes(48000 * 4))
 with (Path(app) / 'Contents/Info.plist').open('wb') as stream:
     plistlib.dump({
         'CFBundleIdentifier': 'com.lecturer.menubar.dev',
         'CFBundleName': 'Lecturer',
         'CFBundleExecutable': 'Lecturer',
         'CFBundlePackageType': 'APPL',
-        'CFBundleShortVersionString': '0.5.1',
-        'CFBundleVersion': '6',
+        'CFBundleShortVersionString': '0.6.0',
+        'CFBundleVersion': '7',
         'CFBundleIconFile': 'Lecturer.icns',
         'LSMinimumSystemVersion': '13.0',
         'LSUIElement': True,

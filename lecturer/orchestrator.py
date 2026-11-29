@@ -129,6 +129,7 @@ class Pipeline:
             capture_plan=capture_plan,
             audio_path=audio_path,
             on_ready=lambda: self.on_event(event="state", state="recording"),
+            on_capture_state=lambda state: self.on_event(event="state", state=state),
         )
         if self._stop_requested:
             self.transcriber.stop()

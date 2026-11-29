@@ -181,8 +181,10 @@ final class Controller: NSObject, ObservableObject, NSApplicationDelegate, UNUse
             switch phase {
             case "starting": state = "Загружаю модель…"; canStop = true
             case "recording":
-                state = "Идёт запись"; started = Date()
+                state = "Идёт запись"
+                if started == nil { started = Date() }
                 item.button?.image = NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: "Recording")
+            case "reconnecting": state = "Переподключаю аудио…"
             case "summarizing": state = "Создаю конспект…"; canStop = false; started = nil
             case "exporting": state = "Экспортирую в Anytype…"; canStop = false
             default: break

@@ -56,32 +56,70 @@ final class Capture {
     var tap = AudioObjectID(0), aggregate = AudioObjectID(0)
     var proc: AudioDeviceIOProcID?
     let queue = DispatchQueue(label: "lecturer.capture", qos: .userInteractive)
-    var silenceEngine: AVAudioEngine?
-    var silencePlayer: AVAudioPlayerNode?
-    var listener: AudioObjectPropertyListenerBlock?
+    var silenceProcess: Process?
+    var listeners: [(AudioObjectPropertySelector, AudioObjectPropertyListenerBlock)] = []
     var timeout: DispatchSourceTimer?
+    var routeTimer: DispatchSourceTimer?
     var lastFrameTime = DispatchTime.now().uptimeNanoseconds
     var framesSent: UInt64 = 0
     var duration: Double = 0
     var diagnosticSent = false
+    var primed = false
 
     func stop() {
         timeout?.cancel(); timeout = nil
-        if let listener {
-            var addr = address(kAudioHardwarePropertyDefaultOutputDevice)
+        routeTimer?.cancel(); routeTimer = nil
+        for (selector, listener) in listeners {
+            var addr = address(selector)
             AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.main, listener)
         }
-        listener = nil
+        listeners.removeAll()
         if let proc { AudioDeviceStop(aggregate, proc); AudioDeviceDestroyIOProcID(aggregate, proc) }
         proc = nil
         if aggregate != 0 { AudioHardwareDestroyAggregateDevice(aggregate); aggregate = 0 }
         if tap != 0 { AudioHardwareDestroyProcessTap(tap); tap = 0 }
-        silencePlayer?.stop(); silenceEngine?.stop()
+        if let silenceProcess, silenceProcess.isRunning { silenceProcess.terminate() }
+        silenceProcess = nil
     }
 
     func fail(_ message: String) -> Never {
         FileHandle.standardError.write(Data((message + "\n").utf8))
         stop(); exit(1)
+    }
+
+    func reconnect(_ message: String) -> Never {
+        // The parent supervisor recreates the tap after macOS settles, and
+        // resamples the new stream back to the session's original sample rate.
+        FileHandle.standardError.write(Data(("LECTURER_RECONNECT " + message + "\n").utf8))
+        stop(); exit(75)
+    }
+
+    func watchRoutes(_ selectors: [AudioObjectPropertySelector]) throws {
+        var baselines: [(AudioObjectPropertySelector, AudioObjectID)] = []
+        for selector in selectors {
+            let original = try defaultDevice(selector)
+            baselines.append((selector, original))
+            let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                if (try? defaultDevice(selector)) != original {
+                    self?.reconnect("Audio device changed")
+                }
+            }
+            var addr = address(selector)
+            if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.main, listener) == noErr {
+                listeners.append((selector, listener))
+            }
+        }
+        // Also cover route changes coalesced/lost during CoreAudio startup.
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 0.25, repeating: 0.25)
+        timer.setEventHandler { [weak self] in
+            for (selector, original) in baselines {
+                if let current = try? defaultDevice(selector), current != original {
+                    self?.reconnect("Audio route changed (poll)")
+                }
+            }
+        }
+        timer.resume(); routeTimer = timer
     }
 
     func start(mode: String, micName: String) throws {
@@ -145,6 +183,25 @@ final class Capture {
         }
         let channels = formats.map { Int($0.mChannelsPerFrame) }, rate = formats[0].mSampleRate
         let diagnostics = ProcessInfo.processInfo.environment["LECTURER_CAPTURE_DIAGNOSTICS"] == "1"
+        if useSystem {
+            // Prime the global tap with a short, silent system-player process.
+            // An in-process AVAudioEngine can reassert its cached output route
+            // while an aggregate tap is being rebuilt (notably with AirPods).
+            let resource = URL(fileURLWithPath: CommandLine.arguments[0])
+                .deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("Resources/Silence.wav").path
+            let path = ProcessInfo.processInfo.environment["LECTURER_SILENCE_FILE"] ?? resource
+            guard FileManager.default.fileExists(atPath: path) else {
+                throw CaptureError(message: "Silence primer resource missing; rebuild Lecturer.app")
+            }
+            let player = Process()
+            player.executableURL = URL(fileURLWithPath: "/usr/bin/afplay")
+            player.arguments = [path]
+            player.standardOutput = FileHandle.nullDevice
+            player.standardError = FileHandle.nullDevice
+            try player.run()
+            silenceProcess = player
+        }
         // Header is the only text on stdout; all subsequent bytes are PCM.
         let header: [String: Any] = ["sample_rate": Int(rate), "channels": 2]
         var headerData = try JSONSerialization.data(withJSONObject: header)
@@ -159,13 +216,21 @@ final class Capture {
                   let first = buffers.first, channels[0] > 0 else { return }
             let count = Int(first.mDataByteSize) / (4 * channels[0])
             guard count > 0 else { return }
+            if !self.primed {
+                self.primed = true
+                // Stop the primer once the tap is delivering frames.
+                DispatchQueue.main.async {
+                    if let player = self.silenceProcess, player.isRunning { player.terminate() }
+                    self.silenceProcess = nil
+                }
+            }
             let frameCounts = zip(buffers, channels).map { Int($0.mDataByteSize) / (4 * $1) }
             if !self.diagnosticSent && diagnostics {
                 FileHandle.standardError.write(Data("stream rates=\(formats.map { $0.mSampleRate }), callback frames=\(frameCounts)\n".utf8))
                 self.diagnosticSent = true
             }
             guard frameCounts.allSatisfy({ $0 == count }) else {
-                DispatchQueue.main.async { self.fail("CoreAudio callback frame counts differ: \(frameCounts)") }
+                DispatchQueue.main.async { self.reconnect("CoreAudio layout changed: \(frameCounts)") }
                 return
             }
             var output = [Float](repeating: 0, count: count * 2)
@@ -191,27 +256,12 @@ final class Capture {
                 DispatchQueue.main.async { self.stop(); exit(0) }
             }
         }, "Create capture callback")
+        // Install route monitoring before sending the first PCM frames. A user
+        // can change devices again as soon as the UI reports resumed capture.
+        var watched: [AudioObjectPropertySelector] = useSystem ? [kAudioHardwarePropertyDefaultOutputDevice] : []
+        if useMic && micName == "default" { watched.append(kAudioHardwarePropertyDefaultInputDevice) }
+        try watchRoutes(watched)
         try check(AudioDeviceStart(aggregate, proc), "Start native capture")
-        if useSystem {
-            // A tap may wait for playback and stall a shared microphone. Feed
-            // digital silence so mic-only conversation still reaches the pipe.
-            let engine = AVAudioEngine(), player = AVAudioPlayerNode()
-            let fmt = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
-            let zero = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 1024)!
-            zero.frameLength = 1024
-            memset(zero.floatChannelData![0], 0, 1024 * 4)
-            memset(zero.floatChannelData![1], 0, 1024 * 4)
-            engine.attach(player); engine.connect(player, to: engine.mainMixerNode, format: fmt)
-            player.scheduleBuffer(zero, at: nil, options: .loops)
-            try engine.start(); player.play()
-            silenceEngine = engine; silencePlayer = player
-        }
-        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.fail("Выходное устройство изменилось. Запись остановлена; начните новую запись на новом устройстве.")
-        }
-        var addr = address(kAudioHardwarePropertyDefaultOutputDevice)
-        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.main, listener)
-        self.listener = listener
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + 10, repeating: 3)
         timer.setEventHandler { [weak self] in
