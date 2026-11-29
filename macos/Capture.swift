@@ -63,6 +63,7 @@ final class Capture {
     var lastFrameTime = DispatchTime.now().uptimeNanoseconds
     var framesSent: UInt64 = 0
     var duration: Double = 0
+    var diagnosticSent = false
 
     func stop() {
         timeout?.cancel(); timeout = nil
@@ -129,11 +130,21 @@ final class Capture {
         try check(AudioHardwareCreateAggregateDevice(desc as CFDictionary, &aggregate), "Create private capture device")
         let streams = try ids(aggregate, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput)
         let formats = try streams.map { try format($0) }
+        // A process tap may report the headphones' 48 kHz while the master
+        // microphone reports 44.1 kHz. HAL still delivers synchronized IOProc
+        // buffers on the aggregate clock. Validate actual buffer frame counts
+        // below instead of rejecting valid device-description sample rates.
+        let layout = formats.map { "\($0.mChannelsPerFrame)ch \($0.mSampleRate)Hz \($0.mBitsPerChannel)bit flags=\($0.mFormatFlags) format=\($0.mFormatID)" }.joined(separator: "; ")
+        if ProcessInfo.processInfo.environment["LECTURER_CAPTURE_INSPECT"] == "1" {
+            FileHandle.standardOutput.write(Data("micStreams=\(micStreamCount), total=\(formats.count): \(layout)\n".utf8))
+            stop(); exit(0)
+        }
         guard !formats.isEmpty, formats.count == micStreamCount + (useSystem ? 1 : 0),
-              formats.allSatisfy({ $0.mFormatID == kAudioFormatLinearPCM && $0.mFormatFlags & kAudioFormatFlagIsFloat != 0 && $0.mBitsPerChannel == 32 && $0.mSampleRate == formats[0].mSampleRate }) else {
-            throw CaptureError(message: "Unexpected CoreAudio stream layout")
+              formats.allSatisfy({ $0.mFormatID == kAudioFormatLinearPCM && $0.mFormatFlags & kAudioFormatFlagIsFloat != 0 && $0.mBitsPerChannel == 32 && $0.mSampleRate.isFinite && $0.mSampleRate > 0 && $0.mChannelsPerFrame > 0 }) else {
+            throw CaptureError(message: "Unexpected CoreAudio stream layout: expected \(micStreamCount + (useSystem ? 1 : 0)) streams; \(layout)")
         }
         let channels = formats.map { Int($0.mChannelsPerFrame) }, rate = formats[0].mSampleRate
+        let diagnostics = ProcessInfo.processInfo.environment["LECTURER_CAPTURE_DIAGNOSTICS"] == "1"
         // Header is the only text on stdout; all subsequent bytes are PCM.
         let header: [String: Any] = ["sample_rate": Int(rate), "channels": 2]
         var headerData = try JSONSerialization.data(withJSONObject: header)
@@ -148,6 +159,15 @@ final class Capture {
                   let first = buffers.first, channels[0] > 0 else { return }
             let count = Int(first.mDataByteSize) / (4 * channels[0])
             guard count > 0 else { return }
+            let frameCounts = zip(buffers, channels).map { Int($0.mDataByteSize) / (4 * $1) }
+            if !self.diagnosticSent && diagnostics {
+                FileHandle.standardError.write(Data("stream rates=\(formats.map { $0.mSampleRate }), callback frames=\(frameCounts)\n".utf8))
+                self.diagnosticSent = true
+            }
+            guard frameCounts.allSatisfy({ $0 == count }) else {
+                DispatchQueue.main.async { self.fail("CoreAudio callback frame counts differ: \(frameCounts)") }
+                return
+            }
             var output = [Float](repeating: 0, count: count * 2)
             for (stream, buffer) in buffers.enumerated() {
                 let n = channels[stream]
