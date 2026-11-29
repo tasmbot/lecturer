@@ -4,6 +4,13 @@ from lecturer.audio.device_detector import detect_source_mode
 from lecturer.config import AudioConfig
 
 
+def test_native_default_device_without_homebrew(monkeypatch):
+    from lecturer.audio.device_detector import get_active_output_device
+    monkeypatch.setattr("lecturer.audio.device_detector.shutil.which", lambda _: None)
+    monkeypatch.setattr("sounddevice.query_devices", lambda **kwargs: {"name": "Lecturer - AirPods"})
+    assert get_active_output_device() == "Lecturer - AirPods"
+
+
 def test_airpods_multi_output_captures_from_aggregate():
     config = AudioConfig()
     with (

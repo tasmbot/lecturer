@@ -28,6 +28,16 @@ final class Controller: NSObject, ObservableObject, NSApplicationDelegate, UNUse
     @Published var settingsMessage = ""
     @Published var notificationStatus = "Не проверено"
     let root = (Bundle.main.object(forInfoDictionaryKey: "LecturerRepository") as? String) ?? ""
+    var bundledWorker: URL? {
+        let path = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/LecturerWorker.app/Contents/MacOS/lecturer-worker")
+        return FileManager.default.isExecutableFile(atPath: path.path) ? path : nil
+    }
+    var supportURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Lecturer", isDirectory: true)
+    }
+    var configURL: URL {
+        bundledWorker != nil ? supportURL.appendingPathComponent(".env") : URL(fileURLWithPath: root + "/.env")
+    }
     var logURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/Lecturer/worker.log")
@@ -35,6 +45,14 @@ final class Controller: NSObject, ObservableObject, NSApplicationDelegate, UNUse
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        do {
+            try FileManager.default.createDirectory(at: supportURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            if bundledWorker != nil && !FileManager.default.fileExists(atPath: configURL.path),
+               let example = Bundle.main.url(forResource: "Config", withExtension: "example") {
+                try Data(contentsOf: example).write(to: configURL, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configURL.path)
+            }
+        } catch { settingsMessage = "Не удалось подготовить конфигурацию: \(error.localizedDescription)" }
         UNUserNotificationCenter.current().delegate = self
         refreshPreferencesStatus()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -62,14 +80,18 @@ final class Controller: NSObject, ObservableObject, NSApplicationDelegate, UNUse
         guard !busy else { return }
         UserDefaults.standard.set(source, forKey: "source")
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: root + "/.venv/bin/python")
-        process.currentDirectoryURL = URL(fileURLWithPath: root)
-        process.arguments = ["-m", "lecturer", "start", "--source", source, "--events-json"]
+        process.executableURL = bundledWorker ?? URL(fileURLWithPath: root + "/.venv/bin/python")
+        process.currentDirectoryURL = bundledWorker != nil ? supportURL : URL(fileURLWithPath: root)
+        process.arguments = (bundledWorker != nil ? [] : ["-m", "lecturer"]) + ["start", "--source", source, "--events-json"]
         var env = ProcessInfo.processInfo.environment
         // Finder does not inherit the interactive shell's Homebrew PATH.
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["PYTHONUNBUFFERED"] = "1"
-        env["PYTHONPATH"] = root
+        if bundledWorker == nil { env["PYTHONPATH"] = root }
+        else { env.removeValue(forKey: "PYTHONPATH"); env.removeValue(forKey: "PYTHONHOME") }
+        env["LECTURER_ENV_FILE"] = configURL.path
+        // The GUI toggle is authoritative even if an imported .env enables WAV.
+        env["LECTURER_SAVE_SOURCE_AUDIO"] = UserDefaults.standard.bool(forKey: "saveSourceAudio") ? "true" : "false"
         // Only explicit GUI overrides win over .env; empty fields inherit it.
         for (key, variable) in [
             "microphone": "LECTURER_MIC_DEVICE",
@@ -196,6 +218,27 @@ final class Controller: NSObject, ObservableObject, NSApplicationDelegate, UNUse
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    func importConfig() {
+        guard !busy else { return }
+        let picker = NSOpenPanel()
+        picker.showsHiddenFiles = true
+        picker.canChooseDirectories = false
+        picker.allowsMultipleSelection = false
+        picker.message = "Выберите .env из прежнего checkout Lecturer. Он будет скопирован в настройки приложения."
+        guard picker.runModal() == .OK, let url = picker.url else { return }
+        let alert = NSAlert()
+        alert.messageText = "Заменить конфигурацию приложения?"
+        alert.informativeText = "Будут импортированы настройки и ключи Anytype из выбранного файла."
+        alert.addButton(withTitle: "Импортировать")
+        alert.addButton(withTitle: "Отмена")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        do {
+            try Data(contentsOf: url).write(to: configURL, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configURL.path)
+            settingsMessage = "Конфигурация импортирована. Сохранение WAV управляется переключателем отдельно."
+        } catch { settingsMessage = error.localizedDescription }
+    }
+
     func refreshPreferencesStatus() {
         atLogin = SMAppService.mainApp.status == .enabled
         UNUserNotificationCenter.current().getNotificationSettings { result in
@@ -314,6 +357,7 @@ struct PreferencesPanel: View {
     @AppStorage("systemGain") var systemGain = ""
     @AppStorage("anytypeExport") var anytypeExport = "inherit"
     @AppStorage("notificationsEnabled") var notificationsEnabled = false
+    @AppStorage("saveSourceAudio") var saveSourceAudio = false
 
     func chooseFolder(_ assign: (String) -> Void) {
         let picker = NSOpenPanel()
@@ -349,6 +393,9 @@ struct PreferencesPanel: View {
                     Text("Включён").tag("true")
                     Text("Выключен").tag("false")
                 }
+                Toggle("Сохранять аудио записи (WAV)", isOn: $saveSourceAudio)
+                Text("По умолчанию выключено. Транскрипт и конспект сохраняются всегда; старые WAV остаются на месте.")
+                    .font(.caption).foregroundStyle(.secondary)
             }.disabled(model.busy)
             Divider()
             Toggle("Открывать при входе в macOS", isOn: Binding(get: { model.atLogin }, set: { model.setLogin($0) }))
@@ -364,7 +411,8 @@ struct PreferencesPanel: View {
             }
             if !model.settingsMessage.isEmpty { Text(model.settingsMessage).font(.caption).foregroundStyle(.secondary) }
             HStack {
-                Button("Открыть .env") { model.open(model.root + "/.env") }
+                Button("Открыть .env") { model.open(model.configURL.path) }
+                Button("Импортировать .env…") { model.importConfig() }.disabled(model.busy)
                 Button("Обновить статус") { model.refreshPreferencesStatus() }
             }
         }.padding(22).frame(width: 560)

@@ -43,21 +43,30 @@ def _run(cmd: list[str]) -> str | None:
 def get_active_output_device() -> str | None:
     """Имя текущего output-устройства macOS."""
     if shutil.which("SwitchAudioSource"):
-        return _run(["SwitchAudioSource", "-c", "-t", "output"])
-    # fallback: osascript не даёт имя устройства напрямую, только громкость.
-    # Пробуем system_profiler — медленно, но работает без доп. утилит.
-    logger.warning(
-        "SwitchAudioSource не найден. Установите: brew install switchaudio-osx. "
-        "Без него автоопределение устройства недоступно."
-    )
-    return None
+        name = _run(["SwitchAudioSource", "-c", "-t", "output"])
+        if name:
+            return name
+    return _default_device_name("output")
 
 
 def get_active_input_device() -> str | None:
     """Имя текущего input-устройства macOS."""
     if shutil.which("SwitchAudioSource"):
-        return _run(["SwitchAudioSource", "-c", "-t", "input"])
-    return None
+        name = _run(["SwitchAudioSource", "-c", "-t", "input"])
+        if name:
+            return name
+    return _default_device_name("input")
+
+
+def _default_device_name(kind: str) -> str | None:
+    """PortAudio/CoreAudio defaults also work in bundles without Homebrew."""
+    import sounddevice as sd
+
+    try:
+        return sd.query_devices(kind=kind)["name"]
+    except Exception as exc:
+        logger.debug("Default %s device unavailable: %s", kind, exc)
+        return None
 
 
 def detect_source_mode(

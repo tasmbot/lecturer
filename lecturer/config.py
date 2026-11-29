@@ -18,7 +18,13 @@ from pathlib import Path
 try:
     from dotenv import load_dotenv
 
-    load_dotenv()
+    # Frozen apps use an explicit per-user file outside the read-only bundle.
+    # CLI keeps the existing repository .env behavior; environment overrides win.
+    config_file = os.environ.get("LECTURER_ENV_FILE")
+    if config_file:
+        load_dotenv(Path(config_file).expanduser())
+    else:
+        load_dotenv()
 except ImportError:
     # python-dotenv не обязателен: если его нет, просто читаем os.environ
     pass
@@ -90,7 +96,7 @@ class AudioConfig:
     # is resampled to sample_rate immediately before VAD/Whisper.
     capture_sample_rate: int = _env_int("LECTURER_CAPTURE_SAMPLE_RATE", 0)
     sample_rate: int = _env_int("LECTURER_SAMPLE_RATE", 16000)
-    save_source_audio: bool = _env_bool("LECTURER_SAVE_SOURCE_AUDIO", True)
+    save_source_audio: bool = _env_bool("LECTURER_SAVE_SOURCE_AUDIO", False)
 
     # Таблица маппинга: подстрока имени системного устройства -> "mode:device_name"
     # Ключи проверяются по вхождению (регистронезависимо), длинные — первыми.

@@ -2,5 +2,6 @@
 *.pyc
 .DS_Store
 dist/
+dist-build-*/
 .pytest_cache/
 .ruff_cache/
