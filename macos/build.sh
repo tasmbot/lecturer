@@ -21,7 +21,7 @@ fi
 cp "$REPO_DIR/.env.example" "$APP_DIR/Contents/Resources/Config.example"
 cp "$REPO_DIR/THIRD_PARTY_NOTICES.md" "$APP_DIR/Contents/Resources/THIRD_PARTY_NOTICES.md"
 mkdir -p "$APP_DIR/Contents/Helpers"
-swiftc -swift-version 5 -target "$(uname -m)-apple-macos13.0" "$REPO_DIR/macos/Capture.swift" -o "$APP_DIR/Contents/Helpers/LecturerCapture" -framework AVFoundation -framework CoreAudio
+swiftc -parse-as-library -swift-version 5 -target "$(uname -m)-apple-macos13.0" "$REPO_DIR/macos/Capture.swift" "$REPO_DIR/macos/PCMTransport.swift" -o "$APP_DIR/Contents/Helpers/LecturerCapture" -framework AVFoundation -framework CoreAudio
 codesign --force --sign - --identifier com.lecturer.capture.dev "$APP_DIR/Contents/Helpers/LecturerCapture"
 ICONSET="$STAGING_DIR/Lecturer.iconset"
 mkdir -p "$ICONSET"
@@ -51,8 +51,8 @@ with (Path(app) / 'Contents/Info.plist').open('wb') as stream:
         'CFBundleName': 'Lecturer',
         'CFBundleExecutable': 'Lecturer',
         'CFBundlePackageType': 'APPL',
-        'CFBundleShortVersionString': '0.6.0',
-        'CFBundleVersion': '7',
+        'CFBundleShortVersionString': '0.6.1',
+        'CFBundleVersion': '8',
         'CFBundleIconFile': 'Lecturer.icns',
         'LSMinimumSystemVersion': '13.0',
         'LSUIElement': True,

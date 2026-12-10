@@ -37,6 +37,8 @@ class NativeInputStream:
         for line in process.stderr:
             self.messages.extend(line)
             del self.messages[:-8192]
+            if line.startswith(b"PCM backlog exceeded memory limit:"):
+                logger.warning(line.decode(errors="replace").strip())
             if line.startswith(b"LECTURER_RECONNECT "):
                 self.route_changed.set()
 

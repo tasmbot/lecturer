@@ -65,6 +65,7 @@ final class Capture {
     var duration: Double = 0
     var diagnosticSent = false
     var primed = false
+    var transport: PCMTransport?
 
     func stop() {
         timeout?.cancel(); timeout = nil
@@ -76,6 +77,7 @@ final class Capture {
         listeners.removeAll()
         if let proc { AudioDeviceStop(aggregate, proc); AudioDeviceDestroyIOProcID(aggregate, proc) }
         proc = nil
+        transport?.cancel(); transport = nil
         if aggregate != 0 { AudioHardwareDestroyAggregateDevice(aggregate); aggregate = 0 }
         if tap != 0 { AudioHardwareDestroyProcessTap(tap); tap = 0 }
         if let silenceProcess, silenceProcess.isRunning { silenceProcess.terminate() }
@@ -206,8 +208,15 @@ final class Capture {
         let header: [String: Any] = ["sample_rate": Int(rate), "channels": 2]
         var headerData = try JSONSerialization.data(withJSONObject: header)
         headerData.append(10); FileHandle.standardOutput.write(headerData)
-        // A slow consumer must never block CoreAudio's callback.
-        _ = fcntl(STDOUT_FILENO, F_SETFL, fcntl(STDOUT_FILENO, F_GETFL) | O_NONBLOCK)
+        // A full OS pipe is normal backpressure, not a corrupt/disconnected
+        // recording. A dedicated writer retries it outside the audio callback.
+        transport = PCMTransport(fd: STDOUT_FILENO,
+            capacityBytes: min(Int(rate) * 8 * 60, 64 * 1024 * 1024),
+            onFailure: { [weak self] message in DispatchQueue.main.async { self?.fail(message) } },
+            onGap: { bytes in
+                let seconds = Double(bytes) / (rate * 8)
+                FileHandle.standardError.write(Data("PCM backlog exceeded memory limit: \(seconds)s replaced with silence; recording continues.\n".utf8))
+            })
         try check(AudioDeviceCreateIOProcIDWithBlock(&proc, aggregate, queue) { [weak self] _, input, _, _, _ in
             guard let self else { return }
             let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
@@ -245,11 +254,7 @@ final class Capture {
                     output[frame * 2 + (isMic ? 1 : 0)] += sample / (isMic ? Float(micStreamCount) : 1)
                 }
             }
-            let written = output.withUnsafeBytes { Darwin.write(STDOUT_FILENO, $0.baseAddress, $0.count) }
-            guard written == count * 8 else {
-                DispatchQueue.main.async { self.fail("Native audio consumer overflow/disconnected; recording stopped to avoid corrupt audio.") }
-                return
-            }
+            self.transport?.enqueue(output.withUnsafeBytes { Data($0) })
             self.lastFrameTime = DispatchTime.now().uptimeNanoseconds
             self.framesSent += UInt64(count)
             if self.duration > 0 && Double(self.framesSent) / rate >= self.duration {
@@ -276,6 +281,9 @@ final class Capture {
     }
 }
 
+@main
+struct CaptureMain {
+static func main() {
 if #available(macOS 14.2, *) {
     let args = CommandLine.arguments
     let capture = Capture()
@@ -296,4 +304,6 @@ if #available(macOS 14.2, *) {
     }
 } else {
     FileHandle.standardError.write(Data("Native capture requires macOS 14.2+\n".utf8)); exit(1)
+}
+}
 }

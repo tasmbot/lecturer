@@ -174,7 +174,13 @@ class RealtimeTranscriber:
             else 0
         )
 
-        audio_queue: queue.Queue[tuple[np.ndarray, bool]] = queue.Queue(maxsize=100)
+        # Allow a buffered native pipe to catch up in a burst after scheduling
+        # delays, without immediately overflowing the transcription queue.
+        queue_blocks = max(10, min(
+            int(120 / max(self.cfg.block_duration, .01)),
+            (64 * 1024 * 1024) // max(1, capture_block_size * self.capture_plan.input_channels * 4),
+        ))
+        audio_queue: queue.Queue[tuple[np.ndarray, bool]] = queue.Queue(maxsize=queue_blocks)
 
         def callback(indata, frames, time_info, status):
             reconnect_gap = isinstance(status, str) and status == "reconnect_gap"
