@@ -8,6 +8,7 @@ import argparse
 import json
 import platform
 import plistlib
+import ssl
 import subprocess
 import tempfile
 import urllib.error
@@ -99,6 +100,13 @@ class GitHub:
         self.token = values.get("password")
         if not self.token:
             raise ValueError("No GitHub credential found in git credential helper")
+        # python.org macOS installations may have no default CA bundle until
+        # Install Certificates.command is run. Add Apple's PEM roots while
+        # retaining certificate/hostname verification and custom default roots.
+        self.tls = ssl.create_default_context()
+        system_roots = Path("/etc/ssl/cert.pem")
+        if system_roots.is_file():
+            self.tls.load_verify_locations(cafile=str(system_roots))
 
     def request(self, url, data=None, method=None, content_type="application/json"):
         request = urllib.request.Request(url, data=data, method=method, headers={
@@ -109,7 +117,7 @@ class GitHub:
             "User-Agent": "Lecturer-release",
         })
         try:
-            with urllib.request.urlopen(request, timeout=300) as response:
+            with urllib.request.urlopen(request, timeout=300, context=self.tls) as response:
                 return json.load(response)
         except urllib.error.HTTPError as error:
             # Never include request headers or credential helper output.
