@@ -13,6 +13,7 @@ import tempfile
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
+import zipfile
 from datetime import datetime, timezone
 from email.utils import format_datetime
 from pathlib import Path
@@ -30,9 +31,7 @@ def run(*args):
     return result.stdout.strip()
 
 
-def validate_bundle(app, config):
-    with (app / "Contents/Info.plist").open("rb") as stream:
-        info = plistlib.load(stream)
+def validate_info(info, config):
     expected = {
         "CFBundleIdentifier": "com.lecturer.menubar.dev",
         "CFBundleShortVersionString": config["version"],
@@ -44,6 +43,11 @@ def validate_bundle(app, config):
         raise ValueError("Bundle metadata differs from update-config.json; rebuild first")
     if "LecturerRepository" in info:
         raise ValueError("Local checkout builds cannot be published")
+
+
+def validate_bundle(app, config):
+    with (app / "Contents/Info.plist").open("rb") as stream:
+        validate_info(plistlib.load(stream), config)
     if not (app / "Contents/Helpers/LecturerWorker.app/Contents/MacOS/lecturer-worker").is_file():
         raise ValueError("Bundled Python worker is missing")
     if platform.machine() != "arm64":
@@ -121,19 +125,32 @@ def main():
     validate_bundle(args.app, config)
     run("codesign", "--verify", "--deep", "--strict", str(args.app))
     tools = Path(run("bash", str(ROOT / "macos/fetch-sparkle.sh")))
-    public_key = run(str(tools / "bin/generate_keys"), "--account", config["keychain_account"], "-p")
-    if public_key != config["public_key"]:
-        raise ValueError("Keychain public key does not match the key trusted by the application")
     folder = ROOT / "dist" / ("release-" + config["version"])
     folder.mkdir(parents=True, exist_ok=True)
     archive = folder / ("Lecturer-" + config["version"] + "-arm64.zip")
-    # Always package the current bundle, never reuse an archive from an older build.
-    with tempfile.TemporaryDirectory(dir=folder) as staging:
-        fresh = Path(staging) / archive.name
-        run("ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(args.app), str(fresh))
-        fresh.replace(archive)
-    signature = run(str(tools / "bin/sign_update"), "--account", config["keychain_account"], "-p", str(archive))
-    run(str(tools / "bin/sign_update"), "--account", config["keychain_account"], "--verify", str(archive), signature)
+    if args.publish:
+        # Publish exactly the reviewed artifact; do not repackage/re-sign it.
+        prepared = ET.parse(folder / "appcast.xml").find("channel/item/enclosure")
+        if prepared is None:
+            raise ValueError("Prepare the signed release first")
+        signature = prepared.attrib[f"{{{SPARKLE}}}edSignature"]
+    else:
+        public_key = run(str(tools / "bin/generate_keys"), "--account", config["keychain_account"], "-p")
+        if public_key != config["public_key"]:
+            raise ValueError("Keychain public key does not match the key trusted by the application")
+        # Always prepare the current bundle, never reuse an older unsigned build.
+        with tempfile.TemporaryDirectory(dir=folder) as staging:
+            fresh = Path(staging) / archive.name
+            run("ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(args.app), str(fresh))
+            fresh.replace(archive)
+        signature = run(str(tools / "bin/sign_update"), "--account", config["keychain_account"], "-p", str(archive))
+    # Verify against the key the installed app trusts, without asking Keychain
+    # for private-key access a second time just to verify a public signature.
+    verifier = tools / "verify-lecturer-update"
+    run("swiftc", str(ROOT / "macos/VerifyUpdate.swift"), "-o", str(verifier))
+    run(str(verifier), str(archive), config["public_key"], signature)
+    with zipfile.ZipFile(archive) as packaged:
+        validate_info(plistlib.loads(packaged.read("Lecturer.app/Contents/Info.plist")), config)
     tag = "dev-v" + config["version"]
     url = f"https://github.com/{REPO}/releases/download/{tag}/{archive.name}"
     feed = make_feed(config, url, signature, archive.stat().st_size, ROOT / "appcast.xml")
