@@ -1,0 +1,18 @@
+<?xml version='1.0' encoding='utf-8'?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+  <channel>
+    <item>
+      <title>Lecturer 0.7.0</title>
+      <pubDate>Fri, 11 Dec 2026 12:39:51 +0000</pubDate>
+      <sparkle:version>10</sparkle:version>
+      <sparkle:shortVersionString>0.7.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+      <description>Обновление Lecturer (канал dev).</description>
+      <enclosure url="https://github.com/tasmbot/lecturer/releases/download/dev-v0.7.0/Lecturer-0.7.0-arm64.zip" length="83652043" type="application/octet-stream" sparkle:edSignature="9bqvQcuLCRk3nrSQqaxxRPIkiPextVvIRCgoVpbdU77Gf3/9rghFK3ipyJQa57kTCI07hNwTGUJHWgfnWO6eCQ==" />
+    </item>
+    <title>Lecturer dev updates</title>
+    <link>https://github.com/tasmbot/lecturer</link>
+    <description>Signed macOS arm64 updates</description>
+    <language>ru</language>
+  </channel>
+</rss>
