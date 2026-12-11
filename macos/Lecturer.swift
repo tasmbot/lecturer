@@ -28,15 +28,19 @@ final class Controller: NSObject, ObservableObject, NSApplicationDelegate, UNUse
     @Published var settingsMessage = ""
     @Published var notificationStatus = "Не проверено"
     let root = (Bundle.main.object(forInfoDictionaryKey: "LecturerRepository") as? String) ?? ""
+    // Missing files do not change a standalone app into a local development build.
+    var isStandalone: Bool { root.isEmpty }
+    var expectedWorker: URL {
+        Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/LecturerWorker.app/Contents/MacOS/lecturer-worker")
+    }
     var bundledWorker: URL? {
-        let path = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/LecturerWorker.app/Contents/MacOS/lecturer-worker")
-        return FileManager.default.isExecutableFile(atPath: path.path) ? path : nil
+        return FileManager.default.isExecutableFile(atPath: expectedWorker.path) ? expectedWorker : nil
     }
     var supportURL: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Lecturer", isDirectory: true)
     }
     var configURL: URL {
-        bundledWorker != nil ? supportURL.appendingPathComponent(".env") : URL(fileURLWithPath: root + "/.env")
+        isStandalone ? supportURL.appendingPathComponent(".env") : URL(fileURLWithPath: root + "/.env")
     }
     var logURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -47,7 +51,7 @@ final class Controller: NSObject, ObservableObject, NSApplicationDelegate, UNUse
         NSApp.setActivationPolicy(.accessory)
         do {
             try FileManager.default.createDirectory(at: supportURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            if bundledWorker != nil && !FileManager.default.fileExists(atPath: configURL.path),
+            if isStandalone && !FileManager.default.fileExists(atPath: configURL.path),
                let example = Bundle.main.url(forResource: "Config", withExtension: "example") {
                 try Data(contentsOf: example).write(to: configURL, options: .atomic)
                 try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configURL.path)
@@ -78,16 +82,26 @@ final class Controller: NSObject, ObservableObject, NSApplicationDelegate, UNUse
 
     func start() {
         guard !busy else { return }
+        if isStandalone && bundledWorker == nil {
+            state = "Приложение перемещено или установлено не полностью"
+            problem = "Закройте Lecturer через «Выход» и запустите его заново из Applications. Если ошибка повторится, скопируйте туда целиком Lecturer.app. Устанавливать Python не требуется."
+            return
+        }
+        if !isStandalone && !FileManager.default.isExecutableFile(atPath: root + "/.venv/bin/python") {
+            state = "Окружение разработки недоступно"
+            problem = "Эта локальная сборка требует .venv в checkout. Используйте автономную сборку Lecturer.app или выполните setup.sh в репозитории."
+            return
+        }
         UserDefaults.standard.set(source, forKey: "source")
         let process = Process()
-        process.executableURL = bundledWorker ?? URL(fileURLWithPath: root + "/.venv/bin/python")
-        process.currentDirectoryURL = bundledWorker != nil ? supportURL : URL(fileURLWithPath: root)
-        process.arguments = (bundledWorker != nil ? [] : ["-m", "lecturer"]) + ["start", "--source", source, "--events-json"]
+        process.executableURL = isStandalone ? expectedWorker : URL(fileURLWithPath: root + "/.venv/bin/python")
+        process.currentDirectoryURL = isStandalone ? supportURL : URL(fileURLWithPath: root)
+        process.arguments = (isStandalone ? [] : ["-m", "lecturer"]) + ["start", "--source", source, "--events-json"]
         var env = ProcessInfo.processInfo.environment
         // Finder does not inherit the interactive shell's Homebrew PATH.
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["PYTHONUNBUFFERED"] = "1"
-        if bundledWorker == nil { env["PYTHONPATH"] = root }
+        if !isStandalone { env["PYTHONPATH"] = root }
         else { env.removeValue(forKey: "PYTHONPATH"); env.removeValue(forKey: "PYTHONHOME") }
         env["LECTURER_ENV_FILE"] = configURL.path
         env["LECTURER_CAPTURE_BACKEND"] = UserDefaults.standard.string(forKey: "captureBackend") ?? "native"
@@ -430,6 +444,17 @@ struct PreferencesPanel: View {
 }
 
 MainActor.assumeIsolated {
+    if CommandLine.arguments.contains("--runtime-info") {
+        let model = Controller()
+        let info: [String: Any] = ["standalone": model.isStandalone,
+                                 "bundle": Bundle.main.bundleURL.path,
+                                 "worker_exists": model.bundledWorker != nil,
+                                 "worker": model.isStandalone ? model.expectedWorker.path : model.root + "/.venv/bin/python",
+                                 "config": model.configURL.path]
+        let data = try! JSONSerialization.data(withJSONObject: info, options: [.sortedKeys])
+        print(String(decoding: data, as: UTF8.self))
+        exit(0)
+    }
     let application = NSApplication.shared
     let controller = Controller()
     application.delegate = controller
