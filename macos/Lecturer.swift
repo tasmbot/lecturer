@@ -5,12 +5,20 @@ import SwiftUI
 import Darwin
 import ServiceManagement
 import UserNotifications
+import Combine
 
 @MainActor
 final class Controller: NSObject, ObservableObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     @Published var state = "Готов к записи"
     @Published var source = UserDefaults.standard.string(forKey: "source") ?? "both"
-    @Published var busy = false
+    @Published var busy = false {
+        didSet {
+            // Finish worker cleanup and final notifications before relaunch.
+            if !busy { DispatchQueue.main.async { self.updates.resumeWhenIdle() } }
+        }
+    }
+    lazy var updates = Updates(isBusy: { [weak self] in self?.busy ?? false })
+    var updateObservation: AnyCancellable?
     @Published var canStop = false
     @Published var elapsed = 0
     @Published var problem = ""
@@ -59,6 +67,8 @@ final class Controller: NSObject, ObservableObject, NSApplicationDelegate, UNUse
         } catch { settingsMessage = "Не удалось подготовить конфигурацию: \(error.localizedDescription)" }
         UNUserNotificationCenter.current().delegate = self
         refreshPreferencesStatus()
+        updates.start(standalone: isStandalone)
+        updateObservation = updates.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.image = NSImage(systemSymbolName: "waveform.circle", accessibilityDescription: "Lecturer")
         item.button?.target = self
@@ -81,7 +91,7 @@ final class Controller: NSObject, ObservableObject, NSApplicationDelegate, UNUse
     }
 
     func start() {
-        guard !busy else { return }
+        guard !busy, !updates.gate.installationRequested else { return }
         if isStandalone && bundledWorker == nil {
             state = "Приложение перемещено или установлено не полностью"
             problem = "Закройте Lecturer через «Выход» и запустите его заново из Applications. Если ошибка повторится, скопируйте туда целиком Lecturer.app. Устанавливать Python не требуется."
@@ -350,6 +360,7 @@ struct Panel: View {
                     .disabled(!model.canStop)
             } else {
                 Button("Начать запись") { model.start() }.keyboardShortcut("r")
+                    .disabled(model.updates.gate.installationRequested)
             }
             if !model.problem.isEmpty {
                 Text(model.problem).foregroundStyle(.red).font(.caption).textSelection(.enabled)
@@ -361,6 +372,7 @@ struct Panel: View {
                 .disabled(model.summary.isEmpty)
             Button("Открыть журнал") { model.open(model.logURL.path) }
             Button("Настройки…") { model.showSettings() }
+            UpdateControls(updates: model.updates)
             Button("Выход") { NSApp.terminate(nil) }
         }.padding(18).frame(width: 340)
     }
@@ -423,6 +435,7 @@ struct PreferencesPanel: View {
             }.disabled(model.busy)
             Divider()
             Toggle("Открывать при входе в macOS", isOn: Binding(get: { model.atLogin }, set: { model.setLogin($0) }))
+            UpdateControls(updates: model.updates, preferences: true)
             Toggle("Уведомлять о результате", isOn: Binding(get: { notificationsEnabled }, set: {
                 notificationsEnabled = $0
                 if $0 { model.enableNotifications() }

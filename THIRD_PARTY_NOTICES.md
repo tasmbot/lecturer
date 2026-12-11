@@ -25,3 +25,11 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+# Automatic updates
+
+The application bundles Sparkle 2.10.1 (MIT):
+https://github.com/sparkle-project/Sparkle
+
+Its full license and copyright notices are included as
+`Contents/Resources/Sparkle-LICENSE` in every built application.

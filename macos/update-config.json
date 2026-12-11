@@ -1,0 +1,7 @@
+{
+  "version": "0.7.0",
+  "build": "10",
+  "feed": "https://raw.githubusercontent.com/tasmbot/lecturer/dev/appcast.xml",
+  "public_key": "UgZb0lC6tDbrEKgMyMC61XK17JKgi9em33VvkC6rzH8=",
+  "keychain_account": "com.lecturer.menubar.dev.updates"
+}
